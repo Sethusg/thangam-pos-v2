@@ -1,0 +1,2571 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  BarChart3,
+  Coffee,
+  Coins,
+  CreditCard,
+  Pencil,
+  Plus,
+  Receipt,
+  Sliders,
+  SlidersHorizontal,
+} from 'lucide-react';
+import {
+  ADD_INS,
+  CATEGORIES,
+  DEFAULT_BRAND_SETTINGS,
+  DEFAULT_CURRENCIES,
+  DEFAULT_REGISTER_NUMBER,
+  DEFAULT_TAX_PERCENT,
+  INITIAL_CUSTOMERS,
+  INITIAL_ORDERS,
+  MENU_ITEMS,
+  calculateOrderTotals,
+  formatCurrency,
+  formatTimestamp,
+  formatTimestampWithSeconds,
+  roundCurrency,
+  setActiveCurrencyConfig,
+} from './data/menuData';
+import {
+  ActiveShift,
+  AddInOption,
+  BrandAnimationStyle,
+  BrandSettings,
+  CategoryConfig,
+  CategoryId,
+  CompletedShift,
+  CurrencyConfig,
+  CustomerOrderRecord,
+  CustomerProfile,
+  EodReport,
+  HomeScreenTheme,
+  MenuItem,
+  ModifierType,
+  Order,
+  OrderLineItem,
+  OrderLocation,
+  PaymentType,
+  ProductSize,
+  StaffRole,
+} from './types/pos';
+import {
+  AddInArtwork,
+  CategoryIcon,
+  FreddersEmblem,
+  ProductArtwork,
+} from './components/PosIcons';
+import { AnimatedBrandTitle } from './components/AnimatedBrandTitle';
+import { ThermalReceipt } from './components/ThermalReceipt';
+import { OrderSummaryPanel } from './components/OrderSummaryPanel';
+import { PrintReceiptModal } from './components/PrintReceiptModal';
+import { SalesSummaryModal } from './components/SalesSummaryModal';
+import {
+  EmployeeShiftControl,
+  formatShiftDuration,
+  formatStaffRole,
+} from './components/EmployeeShiftControl';
+import {
+  CategoryDraft,
+  MenuItemDraft,
+  MenuManagerModal,
+} from './components/MenuManagerModal';
+import {
+  CompleteEodPayload,
+  EodCheckoutModal,
+} from './components/EodCheckoutModal';
+import { BrandSettingsModal } from './components/BrandSettingsModal';
+import {
+  CurrencyDraft,
+  CurrencySettingsModal,
+} from './components/CurrencySettingsModal';
+import { OpeningFloatModal } from './components/OpeningFloatModal';
+import { playPrintReceiptSound } from './utils/posSound';
+
+const STORAGE_KEY = 'fredders_coffee_pos_orders_v1';
+const TAX_STORAGE_KEY = 'fredders_coffee_pos_tax_percent_v1';
+const CATEGORIES_STORAGE_KEY = 'fredders_coffee_pos_categories_v1';
+const MENU_ITEMS_STORAGE_KEY = 'fredders_coffee_pos_menu_items_v1';
+const ACTIVE_SHIFT_KEY = 'fredders_coffee_pos_active_shift_v1';
+const SHIFT_LOG_KEY = 'fredders_coffee_pos_shift_log_v1';
+const EOD_REPORTS_KEY = 'fredders_coffee_pos_eod_reports_v1';
+const BRAND_STORAGE_KEY = 'thangam_coffee_pos_brand_v1';
+const CUSTOMERS_STORAGE_KEY = 'thangam_coffee_pos_customers_v1';
+const CURRENCIES_STORAGE_KEY = 'thangam_coffee_pos_currencies_v1';
+const ACTIVE_CURRENCY_STORAGE_KEY = 'thangam_coffee_pos_active_currency_v1';
+const MODIFIERS: ModifierType[] = ['No', 'Add', 'Lite', 'Extra'];
+const SIZES: ProductSize[] = ['Small', 'Medium', 'Large'];
+type MobilePosTab = 'menu' | 'customize' | 'receipt' | 'checkout';
+
+const HOME_THEME_BACKGROUNDS: Record<HomeScreenTheme, string> = {
+  'warm-latte': 'from-[#f8f2e9] via-[#f4ece0] to-[#ece1d1]',
+  'espresso-cream': 'from-[#efe0cc] via-[#e6d1b6] to-[#dcc2a2]',
+  'matcha-sage': 'from-[#f2f5ed] via-[#e7eee0] to-[#dce6d3]',
+  'clean-ivory': 'from-[#ffffff] via-[#faf8f5] to-[#f2eee8]',
+  'cocoa-roast': 'from-[#e7d6c5] via-[#dec6b0] to-[#d2b59b]',
+};
+
+function loadSavedTaxPercent(): number {
+  try {
+    const raw = localStorage.getItem(TAX_STORAGE_KEY);
+    if (raw === null) return DEFAULT_TAX_PERCENT;
+    const parsed = Number.parseFloat(raw);
+    if (Number.isFinite(parsed) && parsed >= 0 && parsed <= 100) {
+      return parsed;
+    }
+  } catch {
+    // Fallback to default tax rate
+  }
+  return DEFAULT_TAX_PERCENT;
+}
+
+function loadSavedOrders(): Order[] {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY);
+    if (!raw) return INITIAL_ORDERS;
+    const parsed = JSON.parse(raw) as Order[];
+    if (Array.isArray(parsed) && parsed.length > 0) {
+      // Upgrade untouched legacy 2023 seed orders so Today/Weekly/Monthly user-wise reports show live data
+      const allLegacySeed = parsed.every(
+        (o) =>
+          typeof o.createdAt === 'string' &&
+          o.createdAt.startsWith('7/4/2023') &&
+          !o.employeeId
+      );
+      if (allLegacySeed) {
+        return INITIAL_ORDERS;
+      }
+      return parsed;
+    }
+  } catch {
+    // Fallback to initial seeded orders if storage is unavailable
+  }
+  return INITIAL_ORDERS;
+}
+
+function loadSavedCategories(): CategoryConfig[] {
+  try {
+    const raw = localStorage.getItem(CATEGORIES_STORAGE_KEY);
+    if (!raw) return CATEGORIES;
+    const parsed = JSON.parse(raw) as CategoryConfig[];
+    if (Array.isArray(parsed) && parsed.length > 0) {
+      return parsed;
+    }
+  } catch {
+    // Fallback to built-in categories
+  }
+  return CATEGORIES;
+}
+
+function loadSavedMenuItems(): MenuItem[] {
+  try {
+    const raw = localStorage.getItem(MENU_ITEMS_STORAGE_KEY);
+    if (!raw) return MENU_ITEMS;
+    const parsed = JSON.parse(raw) as MenuItem[];
+    if (Array.isArray(parsed)) {
+      return parsed;
+    }
+  } catch {
+    // Fallback to built-in menu catalog
+  }
+  return MENU_ITEMS;
+}
+
+function slugifyId(label: string): string {
+  const base = label
+    .toLowerCase()
+    .trim()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '');
+  return base || 'item';
+}
+
+function loadActiveShift(): ActiveShift | null {
+  try {
+    const raw = localStorage.getItem(ACTIVE_SHIFT_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<ActiveShift>;
+    if (
+      parsed &&
+      typeof parsed.employeeId === 'string' &&
+      parsed.employeeId.trim() !== '' &&
+      typeof parsed.clockInAt === 'number' &&
+      Number.isFinite(parsed.clockInAt)
+    ) {
+      const role: StaffRole =
+        parsed.role === 'admin' ||
+        parsed.role === 'manager' ||
+        parsed.role === 'staff'
+          ? parsed.role
+          : 'staff';
+      const openingFloat =
+        typeof parsed.openingFloat === 'number' &&
+        Number.isFinite(parsed.openingFloat) &&
+        parsed.openingFloat >= 0
+          ? parsed.openingFloat
+          : undefined;
+      return {
+        employeeId: parsed.employeeId,
+        role,
+        clockInAt: parsed.clockInAt,
+        openingFloat,
+      };
+    }
+  } catch {
+    // Ignore storage read issues
+  }
+  return null;
+}
+
+function loadShiftLog(): CompletedShift[] {
+  try {
+    const raw = localStorage.getItem(SHIFT_LOG_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? (parsed as CompletedShift[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+function loadEodReports(): EodReport[] {
+  try {
+    const raw = localStorage.getItem(EOD_REPORTS_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? (parsed as EodReport[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+function loadBrandSettings(): BrandSettings {
+  try {
+    const raw = localStorage.getItem(BRAND_STORAGE_KEY);
+    if (!raw) return DEFAULT_BRAND_SETTINGS;
+    const parsed = JSON.parse(raw) as Partial<BrandSettings>;
+    if (parsed && typeof parsed === 'object') {
+      const rawTop =
+        typeof parsed.logoTopText === 'string' && parsed.logoTopText.trim()
+          ? parsed.logoTopText.trim()
+          : DEFAULT_BRAND_SETTINGS.logoTopText;
+      const rawStoreName =
+        typeof parsed.storeName === 'string' && parsed.storeName.trim()
+          ? parsed.storeName.trim()
+          : DEFAULT_BRAND_SETTINGS.storeName;
+
+      return {
+        logoTopText: /^fredders$/i.test(rawTop)
+          ? DEFAULT_BRAND_SETTINGS.logoTopText
+          : rawTop,
+        logoBottomText:
+          typeof parsed.logoBottomText === 'string'
+            ? parsed.logoBottomText
+            : DEFAULT_BRAND_SETTINGS.logoBottomText,
+        posTitle:
+          typeof parsed.posTitle === 'string' && parsed.posTitle.trim()
+            ? parsed.posTitle
+            : DEFAULT_BRAND_SETTINGS.posTitle,
+        storeName: /fredders/i.test(rawStoreName)
+          ? rawStoreName.replace(/fredders/gi, 'Thangam')
+          : rawStoreName,
+        storeBranch:
+          typeof parsed.storeBranch === 'string'
+            ? parsed.storeBranch
+            : DEFAULT_BRAND_SETTINGS.storeBranch,
+        logoImageUrl:
+          typeof parsed.logoImageUrl === 'string' && parsed.logoImageUrl.trim()
+            ? parsed.logoImageUrl
+            : undefined,
+        emblemColor:
+          typeof parsed.emblemColor === 'string' && parsed.emblemColor.trim()
+            ? parsed.emblemColor
+            : DEFAULT_BRAND_SETTINGS.emblemColor,
+        titleAnimation:
+          typeof parsed.titleAnimation === 'string' &&
+          ['shimmer', 'float', 'wave', 'typewriter', 'pulse', 'marquee', 'none'].includes(
+            parsed.titleAnimation
+          )
+            ? (parsed.titleAnimation as BrandAnimationStyle)
+            : DEFAULT_BRAND_SETTINGS.titleAnimation,
+        homeTheme:
+          typeof parsed.homeTheme === 'string' &&
+          [
+            'warm-latte',
+            'espresso-cream',
+            'matcha-sage',
+            'clean-ivory',
+            'cocoa-roast',
+          ].includes(parsed.homeTheme)
+            ? (parsed.homeTheme as HomeScreenTheme)
+            : DEFAULT_BRAND_SETTINGS.homeTheme,
+        headerStyle:
+          parsed.headerStyle === 'showcase' || parsed.headerStyle === 'classic'
+            ? parsed.headerStyle
+            : DEFAULT_BRAND_SETTINGS.headerStyle,
+        showHomeBanner:
+          typeof parsed.showHomeBanner === 'boolean'
+            ? parsed.showHomeBanner
+            : DEFAULT_BRAND_SETTINGS.showHomeBanner,
+        homeBannerText:
+          typeof parsed.homeBannerText === 'string'
+            ? parsed.homeBannerText
+            : DEFAULT_BRAND_SETTINGS.homeBannerText,
+      };
+    }
+  } catch {
+    // Fallback to default brand settings
+  }
+  return DEFAULT_BRAND_SETTINGS;
+}
+
+function loadSavedCurrencies(): CurrencyConfig[] {
+  try {
+    const raw = localStorage.getItem(CURRENCIES_STORAGE_KEY);
+    if (!raw) return DEFAULT_CURRENCIES;
+    const parsed = JSON.parse(raw);
+    if (Array.isArray(parsed) && parsed.length > 0) {
+      const valid = parsed.filter(
+        (c): c is CurrencyConfig =>
+          c &&
+          typeof c.id === 'string' &&
+          typeof c.code === 'string' &&
+          typeof c.name === 'string' &&
+          typeof c.symbol === 'string'
+      );
+      if (valid.length > 0) {
+        // Ensure at least one currency is active
+        if (!valid.some((c) => c.isActive)) {
+          valid[0] = { ...valid[0], isActive: true };
+        }
+        return valid;
+      }
+    }
+  } catch {
+    // Fallback to built-in currencies
+  }
+  return DEFAULT_CURRENCIES;
+}
+
+function loadActiveCurrencyId(currencies: CurrencyConfig[]): string {
+  try {
+    const saved = localStorage.getItem(ACTIVE_CURRENCY_STORAGE_KEY);
+    if (saved && currencies.some((c) => c.id === saved && c.isActive)) {
+      return saved;
+    }
+  } catch {
+    // Ignore storage read issues
+  }
+  return currencies.find((c) => c.isActive)?.id ?? currencies[0]?.id ?? 'usd';
+}
+
+function loadSavedCustomers(): CustomerProfile[] {
+  try {
+    const raw = localStorage.getItem(CUSTOMERS_STORAGE_KEY);
+    if (!raw) return INITIAL_CUSTOMERS;
+    const parsed = JSON.parse(raw);
+    if (Array.isArray(parsed)) {
+      return parsed as CustomerProfile[];
+    }
+  } catch {
+    // Fallback to initial customers
+  }
+  return INITIAL_CUSTOMERS;
+}
+
+function createUid(prefix: string): string {
+  return `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+}
+
+export default function App() {
+  const [categories, setCategories] = useState<CategoryConfig[]>(() =>
+    loadSavedCategories()
+  );
+  const [menuItems, setMenuItems] = useState<MenuItem[]>(() =>
+    loadSavedMenuItems()
+  );
+  const [orders, setOrders] = useState<Order[]>(() => loadSavedOrders());
+  const [activeShift, setActiveShift] = useState<ActiveShift | null>(() =>
+    loadActiveShift()
+  );
+  const [shiftLog, setShiftLog] = useState<CompletedShift[]>(() =>
+    loadShiftLog()
+  );
+  const [eodReports, setEodReports] = useState<EodReport[]>(() =>
+    loadEodReports()
+  );
+  const [brandSettings, setBrandSettings] = useState<BrandSettings>(() =>
+    loadBrandSettings()
+  );
+  const [customers, setCustomers] = useState<CustomerProfile[]>(() =>
+    loadSavedCustomers()
+  );
+  const [currencies, setCurrencies] = useState<CurrencyConfig[]>(() =>
+    loadSavedCurrencies()
+  );
+  const [activeCurrencyId, setActiveCurrencyId] = useState<string>(() =>
+    loadActiveCurrencyId(loadSavedCurrencies())
+  );
+  const [mobileTab, setMobileTab] = useState<MobilePosTab>('menu');
+  const [activeOrderNumber, setActiveOrderNumber] = useState<number>(() => {
+    const saved = loadSavedOrders();
+    const orderEight = saved.find((o) => o.orderNumber === 8);
+    if (orderEight) return 8;
+    return saved[saved.length - 1]?.orderNumber ?? 8;
+  });
+
+  const [activeCategory, setActiveCategory] = useState<CategoryId>(() => {
+    const initialCats = loadSavedCategories();
+    return initialCats.some((c) => c.id === 'roasted-beans')
+      ? 'roasted-beans'
+      : initialCats[0]?.id ?? 'coffee';
+  });
+  const [selectedLineId, setSelectedLineId] = useState<string | null>('ord8-5');
+  const [activeModifier, setActiveModifier] = useState<ModifierType>('Add');
+  const [preferredSize, setPreferredSize] = useState<ProductSize>('Medium');
+  const [taxPercent, setTaxPercent] = useState<number>(() => loadSavedTaxPercent());
+  const [showPrintModal, setShowPrintModal] = useState(false);
+  const [isPrintingReceipt, setIsPrintingReceipt] = useState(false);
+  const [showSalesSummary, setShowSalesSummary] = useState(false);
+  const [showMenuManager, setShowMenuManager] = useState(false);
+  const [showEodModal, setShowEodModal] = useState(false);
+  const [eodOpenedByCheckout, setEodOpenedByCheckout] = useState(false);
+  const [showBrandModal, setShowBrandModal] = useState(false);
+  const [showCurrencyModal, setShowCurrencyModal] = useState(false);
+  const [pendingStaffCheckIn, setPendingStaffCheckIn] = useState<string | null>(
+    null
+  );
+  const [summaryRefreshToken, setSummaryRefreshToken] = useState(0);
+  const [toastMessage, setToastMessage] = useState<string | null>(null);
+  const [liveTimestamp, setLiveTimestamp] = useState<string>(() =>
+    formatTimestampWithSeconds()
+  );
+  const printTimerRef = useRef<number | null>(null);
+
+  // Resolve and synchronize the active POS currency synchronously before rendering children
+  const activeCurrency = useMemo<CurrencyConfig>(() => {
+    return (
+      currencies.find((c) => c.id === activeCurrencyId && c.isActive) ??
+      currencies.find((c) => c.isActive) ??
+      currencies[0] ??
+      DEFAULT_CURRENCIES[0]
+    );
+  }, [currencies, activeCurrencyId]);
+  setActiveCurrencyConfig(activeCurrency);
+
+  // Only Manager and Super Admin can see or open Currency, Home & Logo, Manage Menu, and Sales Summary
+  const isManagerOrSuperAdmin =
+    activeShift !== null &&
+    (activeShift.role === 'manager' || activeShift.role === 'admin');
+
+  // Auto-close management modals whenever the user logs out or switches to Staff
+  useEffect(() => {
+    if (!isManagerOrSuperAdmin) {
+      setShowCurrencyModal(false);
+      setShowBrandModal(false);
+      setShowMenuManager(false);
+      setShowSalesSummary(false);
+    }
+  }, [isManagerOrSuperAdmin]);
+
+  // Real-time 1-second clock sync for active receipts and printing
+  useEffect(() => {
+    const interval = window.setInterval(() => {
+      setLiveTimestamp(formatTimestampWithSeconds());
+    }, 1000);
+    return () => window.clearInterval(interval);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (printTimerRef.current !== null) {
+        window.clearTimeout(printTimerRef.current);
+      }
+    };
+  }, []);
+
+  // Persist order history cleanly in localStorage
+  useEffect(() => {
+    try {
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(orders));
+    } catch {
+      // Ignore quota errors
+    }
+  }, [orders]);
+
+  // Persist configured sales tax percentage
+  useEffect(() => {
+    try {
+      localStorage.setItem(TAX_STORAGE_KEY, String(taxPercent));
+    } catch {
+      // Ignore quota errors
+    }
+  }, [taxPercent]);
+
+  // Persist custom categories and menu items
+  useEffect(() => {
+    try {
+      localStorage.setItem(CATEGORIES_STORAGE_KEY, JSON.stringify(categories));
+    } catch {
+      // Ignore quota errors
+    }
+  }, [categories]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(MENU_ITEMS_STORAGE_KEY, JSON.stringify(menuItems));
+    } catch {
+      // Ignore quota errors
+    }
+  }, [menuItems]);
+
+  // Persist employee shift and EOD reports
+  useEffect(() => {
+    try {
+      if (activeShift) {
+        localStorage.setItem(ACTIVE_SHIFT_KEY, JSON.stringify(activeShift));
+      } else {
+        localStorage.removeItem(ACTIVE_SHIFT_KEY);
+      }
+    } catch {
+      // Ignore quota errors
+    }
+  }, [activeShift]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(SHIFT_LOG_KEY, JSON.stringify(shiftLog));
+    } catch {
+      // Ignore quota errors
+    }
+  }, [shiftLog]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(EOD_REPORTS_KEY, JSON.stringify(eodReports));
+    } catch {
+      // Ignore quota errors
+    }
+  }, [eodReports]);
+
+  // Persist customizable store logo & brand identity and sync document title
+  useEffect(() => {
+    try {
+      localStorage.setItem(BRAND_STORAGE_KEY, JSON.stringify(brandSettings));
+    } catch {
+      // Ignore quota errors
+    }
+    const cleanTitle = `${brandSettings.storeName} · ${brandSettings.posTitle}`;
+    document.title = cleanTitle;
+  }, [brandSettings]);
+
+  // Persist customer list & tracked order history in localStorage
+  useEffect(() => {
+    try {
+      localStorage.setItem(CUSTOMERS_STORAGE_KEY, JSON.stringify(customers));
+    } catch {
+      // Ignore quota errors
+    }
+  }, [customers]);
+
+  // Persist configured currencies & selected active POS currency
+  useEffect(() => {
+    try {
+      localStorage.setItem(CURRENCIES_STORAGE_KEY, JSON.stringify(currencies));
+    } catch {
+      // Ignore quota errors
+    }
+  }, [currencies]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(ACTIVE_CURRENCY_STORAGE_KEY, activeCurrency.id);
+    } catch {
+      // Ignore quota errors
+    }
+  }, [activeCurrency.id]);
+
+  const showNotice = useCallback((msg: string) => {
+    setToastMessage(msg);
+  }, []);
+
+  useEffect(() => {
+    if (!toastMessage) return;
+    const timer = window.setTimeout(() => setToastMessage(null), 2400);
+    return () => window.clearTimeout(timer);
+  }, [toastMessage]);
+
+  const currentOrder = useMemo<Order>(() => {
+    const found = orders.find((o) => o.orderNumber === activeOrderNumber);
+    if (found) return found;
+    return {
+      orderNumber: activeOrderNumber,
+      registerNumber: DEFAULT_REGISTER_NUMBER,
+      location: 'Take Away',
+      paymentType: 'Cash',
+      items: [],
+      paidInput: '',
+      createdAt: formatTimestamp(),
+      status: 'open',
+    };
+  }, [orders, activeOrderNumber]);
+
+  const effectiveTaxPercent = currentOrder.taxRatePercent ?? taxPercent;
+  const effectiveDiscountPercent = currentOrder.discountPercent ?? 0;
+
+  const totals = useMemo(
+    () =>
+      calculateOrderTotals(
+        currentOrder.items,
+        currentOrder.paidInput,
+        effectiveTaxPercent,
+        effectiveDiscountPercent
+      ),
+    [
+      currentOrder.items,
+      currentOrder.paidInput,
+      effectiveTaxPercent,
+      effectiveDiscountPercent,
+    ]
+  );
+
+  const updateCurrentOrder = useCallback(
+    (updater: (order: Order) => Order) => {
+      setOrders((prev) => {
+        const exists = prev.some((o) => o.orderNumber === activeOrderNumber);
+        if (!exists) {
+          return [...prev, updater(currentOrder)];
+        }
+        return prev.map((o) =>
+          o.orderNumber === activeOrderNumber ? updater(o) : o
+        );
+      });
+    },
+    [activeOrderNumber, currentOrder]
+  );
+
+  const selectedLine = useMemo<OrderLineItem | null>(() => {
+    if (!selectedLineId) return null;
+    return currentOrder.items.find((item) => item.id === selectedLineId) ?? null;
+  }, [currentOrder.items, selectedLineId]);
+
+  const selectedMenuItem = useMemo<MenuItem | null>(() => {
+    if (!selectedLine) return null;
+    return menuItems.find((m) => m.id === selectedLine.menuItemId) ?? null;
+  }, [menuItems, selectedLine]);
+
+  const activeCategoryConfig = useMemo<CategoryConfig>(
+    () =>
+      categories.find((c) => c.id === activeCategory) ??
+      categories[0] ??
+      CATEGORIES[0],
+    [activeCategory, categories]
+  );
+
+  const categoryMenuItems = useMemo(
+    () => menuItems.filter((item) => item.category === activeCategoryConfig.id),
+    [activeCategoryConfig.id, menuItems]
+  );
+
+  const categoryAddIns = useMemo(() => {
+    const direct = ADD_INS.filter((a) =>
+      a.categories.includes(activeCategoryConfig.id)
+    );
+    if (direct.length > 0) return direct;
+    // Sensible defaults for newly created custom categories
+    const fallbackCategory = activeCategoryConfig.hasSizes ? 'coffee' : 'bakery';
+    return ADD_INS.filter((a) => a.categories.includes(fallbackCategory));
+  }, [activeCategoryConfig.hasSizes, activeCategoryConfig.id]);
+
+  // Add item to receipt when clicking a product tile
+  const handleAddMenuItem = useCallback(
+    (item: MenuItem) => {
+      const size = item.sizePrices
+        ? preferredSize ?? item.defaultSize ?? 'Medium'
+        : undefined;
+      const unitPrice =
+        size && item.sizePrices ? item.sizePrices[size] : item.basePrice;
+
+      const newLine: OrderLineItem = {
+        id: createUid('line'),
+        menuItemId: item.id,
+        category: item.category,
+        name: item.name,
+        size,
+        unitPrice,
+        addIns: [],
+      };
+
+      updateCurrentOrder((order) => ({
+        ...order,
+        items: [...order.items, newLine],
+      }));
+      setSelectedLineId(newLine.id);
+    },
+    [preferredSize, updateCurrentOrder]
+  );
+
+  // Select size: update selected line if it supports sizes, else update preferred default size
+  const handleSelectSize = useCallback(
+    (size: ProductSize) => {
+      setPreferredSize(size);
+      if (selectedLine && selectedMenuItem?.sizePrices) {
+        const nextPrice = selectedMenuItem.sizePrices[size];
+        updateCurrentOrder((order) => ({
+          ...order,
+          items: order.items.map((line) =>
+            line.id === selectedLine.id
+              ? { ...line, size, unitPrice: nextPrice }
+              : line
+          ),
+        }));
+      }
+    },
+    [selectedLine, selectedMenuItem, updateCurrentOrder]
+  );
+
+  // Toggle or update add-in on the selected receipt line
+  const handleToggleAddIn = useCallback(
+    (addIn: AddInOption) => {
+      // Find target line: prefer selectedLine if it matches category, else latest item in active category
+      let targetLine: OrderLineItem | undefined =
+        selectedLine && selectedLine.category === activeCategory
+          ? selectedLine
+          : undefined;
+
+      if (!targetLine) {
+        for (let i = currentOrder.items.length - 1; i >= 0; i -= 1) {
+          if (currentOrder.items[i].category === activeCategory) {
+            targetLine = currentOrder.items[i];
+            break;
+          }
+        }
+      }
+
+      if (!targetLine) {
+        showNotice(`Tap a ${activeCategoryConfig.label} item first to customize it.`);
+        return;
+      }
+
+      setSelectedLineId(targetLine.id);
+      const effectivePrice = activeModifier === 'No' ? 0 : addIn.price;
+
+      updateCurrentOrder((order) => ({
+        ...order,
+        items: order.items.map((line) => {
+          if (line.id !== targetLine!.id) return line;
+          const existingIdx = line.addIns.findIndex(
+            (entry) => entry.addInId === addIn.id
+          );
+          if (existingIdx >= 0) {
+            const existing = line.addIns[existingIdx];
+            // Clicking same modifier toggles it off; different modifier updates it
+            if (existing.modifier === activeModifier) {
+              return {
+                ...line,
+                addIns: line.addIns.filter((_, idx) => idx !== existingIdx),
+              };
+            }
+            return {
+              ...line,
+              addIns: line.addIns.map((entry, idx) =>
+                idx === existingIdx
+                  ? { ...entry, modifier: activeModifier, price: effectivePrice }
+                  : entry
+              ),
+            };
+          }
+          return {
+            ...line,
+            addIns: [
+              ...line.addIns,
+              {
+                id: createUid('mod'),
+                addInId: addIn.id,
+                name: addIn.name,
+                modifier: activeModifier,
+                price: effectivePrice,
+              },
+            ],
+          };
+        }),
+      }));
+    },
+    [
+      activeCategory,
+      activeCategoryConfig.label,
+      activeModifier,
+      currentOrder.items,
+      selectedLine,
+      showNotice,
+      updateCurrentOrder,
+    ]
+  );
+
+  // Select a line item directly on the receipt
+  const handleSelectReceiptLine = useCallback(
+    (lineId: string) => {
+      setSelectedLineId(lineId);
+      const line = currentOrder.items.find((l) => l.id === lineId);
+      if (line) {
+        setActiveCategory(line.category);
+        if (line.size) {
+          setPreferredSize(line.size);
+        }
+      }
+    },
+    [currentOrder.items]
+  );
+
+  const handleRemoveLine = useCallback(
+    (lineId: string) => {
+      updateCurrentOrder((order) => ({
+        ...order,
+        items: order.items.filter((l) => l.id !== lineId),
+      }));
+      if (selectedLineId === lineId) {
+        setSelectedLineId(null);
+      }
+    },
+    [selectedLineId, updateCurrentOrder]
+  );
+
+  const handleRemoveAddIn = useCallback(
+    (lineId: string, addInInstanceId: string) => {
+      updateCurrentOrder((order) => ({
+        ...order,
+        items: order.items.map((line) =>
+          line.id === lineId
+            ? {
+                ...line,
+                addIns: line.addIns.filter((a) => a.id !== addInInstanceId),
+              }
+            : line
+        ),
+      }));
+    },
+    [updateCurrentOrder]
+  );
+
+  const handleClearReceipt = useCallback(() => {
+    if (currentOrder.items.length === 0) return;
+    updateCurrentOrder((order) => ({
+      ...order,
+      items: [],
+      paidInput: '',
+      discountPercent: 0,
+      printedAt: undefined,
+      status: 'open',
+    }));
+    setSelectedLineId(null);
+    showNotice(`Cleared all items from Order #${currentOrder.orderNumber}`);
+  }, [currentOrder.items.length, currentOrder.orderNumber, showNotice, updateCurrentOrder]);
+
+  const handleChangeLocation = useCallback(
+    (location: OrderLocation) => {
+      updateCurrentOrder((order) => ({ ...order, location }));
+    },
+    [updateCurrentOrder]
+  );
+
+  const handleChangePaymentType = useCallback(
+    (paymentType: PaymentType) => {
+      updateCurrentOrder((order) => {
+        const currentTotals = calculateOrderTotals(
+          order.items,
+          order.paidInput,
+          order.taxRatePercent ?? taxPercent,
+          order.discountPercent ?? 0
+        );
+        // One-tap exact tender for non-cash tenders (Visa/Master, Nets, QR, Cheque, Gift Card, Kiosk)
+        const shouldAutoFill =
+          paymentType !== 'Cash' &&
+          order.paidInput === '' &&
+          currentTotals.total > 0;
+        return {
+          ...order,
+          paymentType,
+          paidInput: shouldAutoFill
+            ? currentTotals.total.toFixed(2)
+            : order.paidInput,
+        };
+      });
+    },
+    [taxPercent, updateCurrentOrder]
+  );
+
+  const handleChangeTaxPercent = useCallback(
+    (nextTaxPercent: number) => {
+      const clamped = Number.isFinite(nextTaxPercent)
+        ? Math.min(100, Math.max(0, nextTaxPercent))
+        : 0;
+      setTaxPercent(clamped);
+      updateCurrentOrder((order) => ({
+        ...order,
+        taxRatePercent: clamped,
+      }));
+    },
+    [updateCurrentOrder]
+  );
+
+  const handleChangeDiscountPercent = useCallback(
+    (nextDiscountPercent: number) => {
+      const clamped = Number.isFinite(nextDiscountPercent)
+        ? Math.min(100, Math.max(0, nextDiscountPercent))
+        : 0;
+      updateCurrentOrder((order) => ({
+        ...order,
+        discountPercent: clamped,
+      }));
+    },
+    [updateCurrentOrder]
+  );
+
+  const handleChangeRegister = useCallback(
+    (registerNumber: string) => {
+      updateCurrentOrder((order) => ({ ...order, registerNumber }));
+    },
+    [updateCurrentOrder]
+  );
+
+  const handleKeypadPress = useCallback(
+    (key: string) => {
+      updateCurrentOrder((order) => {
+        if (key === 'C') {
+          return { ...order, paidInput: '' };
+        }
+        if (key === 'BACKSPACE') {
+          return { ...order, paidInput: order.paidInput.slice(0, -1) };
+        }
+        if (key === '.') {
+          if (order.paidInput.includes('.')) return order;
+          return {
+            ...order,
+            paidInput: order.paidInput === '' ? '0.' : `${order.paidInput}.`,
+          };
+        }
+        // Digit 0-9
+        const next = order.paidInput === '0' ? key : `${order.paidInput}${key}`;
+        const decimalParts = next.split('.');
+        if (decimalParts[1] && decimalParts[1].length > 2) return order;
+        if (decimalParts[0].length > 6) return order;
+        return { ...order, paidInput: next };
+      });
+    },
+    [updateCurrentOrder]
+  );
+
+  const handleFillExactAmount = useCallback(() => {
+    if (totals.total <= 0) return;
+    updateCurrentOrder((order) => ({
+      ...order,
+      paidInput: totals.total.toFixed(2),
+    }));
+  }, [totals.total, updateCurrentOrder]);
+
+  // Support physical keyboard numeric input for fast cashier workflow
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT' ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+      if (showPrintModal) {
+        if (e.key === 'Escape') setShowPrintModal(false);
+        return;
+      }
+      if (
+        showSalesSummary ||
+        showMenuManager ||
+        showEodModal ||
+        showBrandModal ||
+        showCurrencyModal ||
+        pendingStaffCheckIn !== null
+      ) {
+        return;
+      }
+      if (/^[0-9]$/.test(e.key)) {
+        handleKeypadPress(e.key);
+      } else if (e.key === '.') {
+        handleKeypadPress('.');
+      } else if (e.key === 'Backspace') {
+        handleKeypadPress('BACKSPACE');
+      } else if (e.key === 'Escape' || e.key.toLowerCase() === 'c') {
+        handleKeypadPress('C');
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [
+    handleKeypadPress,
+    pendingStaffCheckIn,
+    showBrandModal,
+    showCurrencyModal,
+    showEodModal,
+    showMenuManager,
+    showPrintModal,
+    showSalesSummary,
+  ]);
+
+  // --- Employee Shift & EOD Check-Out Handlers ---
+  const handleRequestClockIn = useCallback(
+    (employeeId: string, role: StaffRole) => {
+      // Normal staff MUST enter an opening cash float before checking in
+      if (role === 'staff') {
+        setPendingStaffCheckIn(employeeId);
+        return;
+      }
+
+      // Admin and Manager log in directly with no opening float required
+      const clockInAt = Date.now();
+      setActiveShift({ employeeId, role, clockInAt });
+      showNotice(
+        `${employeeId} (${formatStaffRole(role)}) logged in · No opening float required`
+      );
+    },
+    [showNotice]
+  );
+
+  const handleConfirmStaffOpeningFloat = useCallback(
+    (openingFloat: number) => {
+      if (!pendingStaffCheckIn) return;
+      const employeeId = pendingStaffCheckIn;
+      const clockInAt = Date.now();
+      setActiveShift({
+        employeeId,
+        role: 'staff',
+        clockInAt,
+        openingFloat,
+      });
+      setPendingStaffCheckIn(null);
+      showNotice(
+        `${employeeId} (Staff) checked in · Opening Float ${formatCurrency(openingFloat)}`
+      );
+    },
+    [pendingStaffCheckIn, showNotice]
+  );
+
+  const handleCheckoutToEod = useCallback(() => {
+    if (!activeShift) return;
+    setEodOpenedByCheckout(true);
+    setShowEodModal(true);
+  }, [activeShift]);
+
+  const handleClockOut = useCallback(() => {
+    if (!activeShift) return;
+    const clockOutAt = Date.now();
+    const durationMs = Math.max(0, clockOutAt - activeShift.clockInAt);
+    const completed: CompletedShift = {
+      id: `shift-${clockOutAt}`,
+      employeeId: activeShift.employeeId,
+      role: activeShift.role,
+      clockInAt: activeShift.clockInAt,
+      clockOutAt,
+      durationMs,
+      openingFloat: activeShift.openingFloat,
+    };
+    setShiftLog((prev) => [completed, ...prev].slice(0, 20));
+    setActiveShift(null);
+    showNotice(
+      `${activeShift.employeeId} (${formatStaffRole(activeShift.role)}) clocked out (${formatShiftDuration(durationMs)})`
+    );
+  }, [activeShift, showNotice]);
+
+  const handleCompleteEodCheckout = useCallback(
+    (params: CompleteEodPayload): EodReport => {
+      const checkInAt = activeShift?.clockInAt ?? params.checkOutAt;
+      const employeeId = activeShift?.employeeId ?? 'UNKNOWN';
+      const role = activeShift?.role ?? 'staff';
+      const durationMs = Math.max(0, params.checkOutAt - checkInAt);
+      const cashVariance = roundCurrency(
+        params.cashCounted - params.cashExpected
+      );
+      const varianceStatus: 'balanced' | 'extra' | 'short' =
+        cashVariance > 0 ? 'extra' : cashVariance < 0 ? 'short' : 'balanced';
+
+      const netCashCollected = roundCurrency(
+        params.cashCounted - params.openingFloat
+      );
+      const totalCollected = roundCurrency(
+        netCashCollected + params.metrics.cardTotal + params.metrics.onlineTotal
+      );
+
+      const report: EodReport = {
+        id: `eod-${params.checkOutAt}`,
+        employeeId,
+        role,
+        registerNumber: currentOrder.registerNumber || DEFAULT_REGISTER_NUMBER,
+        checkInAt,
+        checkOutAt: params.checkOutAt,
+        durationMs,
+        completedOrdersCount: params.metrics.completedOrdersCount,
+        subtotal: params.metrics.subtotal,
+        tax: params.metrics.tax,
+        discounts: params.metrics.discounts,
+        totalRevenue: params.metrics.totalRevenue,
+        openingFloat: params.openingFloat,
+        cashSales: params.cashSales,
+        cashExpected: params.cashExpected,
+        cashCounted: params.cashCounted,
+        cashVariance,
+        varianceStatus,
+        denominations: params.denominations,
+        cardTotal: params.metrics.cardTotal,
+        giftCardTotal: params.metrics.giftCardTotal,
+        onlineTotal: params.metrics.onlineTotal,
+        netsTotal: params.metrics.netsTotal,
+        qrTotal: params.metrics.qrTotal,
+        chequeTotal: params.metrics.chequeTotal,
+        kioskTotal: params.metrics.kioskTotal,
+        totalCollected,
+        cardEodAutoClosed: true,
+        onlineEodAutoClosed: true,
+        notes: params.notes,
+      };
+
+      const completedShift: CompletedShift = {
+        id: `shift-eod-${params.checkOutAt}`,
+        employeeId,
+        role,
+        clockInAt: checkInAt,
+        clockOutAt: params.checkOutAt,
+        durationMs,
+        openingFloat: params.openingFloat,
+        eodClosed: true,
+      };
+
+      setEodReports((prev) => [report, ...prev].slice(0, 30));
+      setShiftLog((prev) => [completedShift, ...prev].slice(0, 20));
+      setActiveShift(null);
+      playPrintReceiptSound();
+      const varianceLabel =
+        varianceStatus === 'extra'
+          ? `Cash Extra +${formatCurrency(cashVariance)}`
+          : varianceStatus === 'short'
+          ? `Cash Short ${formatCurrency(cashVariance)}`
+          : 'Cash Balanced';
+      showNotice(
+        `EOD closed for ${employeeId} · ${varianceLabel} · Card & Online EOD Auto-Closed`
+      );
+      return report;
+    },
+    [activeShift, currentOrder.registerNumber, showNotice]
+  );
+
+  // --- Category Menu CRUD Handlers ---
+  const handleAddCategory = useCallback(
+    (draft: CategoryDraft) => {
+      const baseSlug = slugifyId(draft.label);
+      const uniqueId = categories.some((c) => c.id === baseSlug)
+        ? `${baseSlug}-${Date.now().toString(36).slice(-4)}`
+        : baseSlug;
+
+      const created: CategoryConfig = {
+        id: uniqueId,
+        label: draft.label,
+        hasSizes: draft.hasSizes,
+        iconKey: draft.iconKey,
+        imageUrl: draft.imageUrl,
+      };
+      setCategories((prev) => [...prev, created]);
+      setActiveCategory(created.id);
+      showNotice(`Added category "${created.label}"`);
+    },
+    [categories, showNotice]
+  );
+
+  const handleUpdateCategory = useCallback(
+    (id: CategoryId, draft: CategoryDraft) => {
+      setCategories((prev) =>
+        prev.map((cat) =>
+          cat.id === id
+            ? {
+                ...cat,
+                label: draft.label,
+                hasSizes: draft.hasSizes,
+                iconKey: draft.iconKey,
+                imageUrl: draft.imageUrl,
+              }
+            : cat
+        )
+      );
+
+      // Keep item pricing structures synchronized if sizing mode changed
+      setMenuItems((prev) =>
+        prev.map((item) => {
+          if (item.category !== id) return item;
+          if (draft.hasSizes && !item.sizePrices) {
+            const med = roundCurrency(item.basePrice);
+            return {
+              ...item,
+              sizePrices: {
+                Small: roundCurrency(Math.max(0.5, med * 0.85)),
+                Medium: med,
+                Large: roundCurrency(med * 1.15),
+              },
+              defaultSize: 'Medium',
+            };
+          }
+          if (!draft.hasSizes && item.sizePrices) {
+            const { sizePrices: _removed, defaultSize: _def, ...rest } = item;
+            return {
+              ...rest,
+              basePrice: roundCurrency(item.sizePrices.Medium ?? item.basePrice),
+            };
+          }
+          return item;
+        })
+      );
+
+      showNotice(`Updated category "${draft.label}"`);
+    },
+    [showNotice]
+  );
+
+  const handleDeleteCategory = useCallback(
+    (id: CategoryId) => {
+      if (categories.length <= 1) {
+        showNotice('At least one category must remain.');
+        return;
+      }
+      const target = categories.find((c) => c.id === id);
+      const remaining = categories.filter((c) => c.id !== id);
+      setCategories(remaining);
+      setMenuItems((prev) => prev.filter((item) => item.category !== id));
+      if (activeCategory === id && remaining[0]) {
+        setActiveCategory(remaining[0].id);
+      }
+      if (target) {
+        showNotice(`Deleted category "${target.label}"`);
+      }
+    },
+    [activeCategory, categories, showNotice]
+  );
+
+  // --- Menu Item CRUD Handlers ---
+  const handleAddMenuItemToCatalog = useCallback(
+    (draft: MenuItemDraft) => {
+      const baseSlug = slugifyId(draft.name);
+      const uniqueId = menuItems.some((m) => m.id === baseSlug)
+        ? `${baseSlug}-${Date.now().toString(36).slice(-4)}`
+        : baseSlug;
+
+      const created: MenuItem = {
+        id: uniqueId,
+        category: draft.category,
+        name: draft.name,
+        basePrice: draft.basePrice,
+        sizePrices: draft.sizePrices,
+        defaultSize: draft.defaultSize,
+        imageUrl: draft.imageUrl,
+        artVariant: draft.artVariant,
+      };
+      setMenuItems((prev) => [...prev, created]);
+      setActiveCategory(created.category);
+      showNotice(`Added "${created.name}" to menu`);
+    },
+    [menuItems, showNotice]
+  );
+
+  const handleUpdateMenuItemInCatalog = useCallback(
+    (id: string, draft: MenuItemDraft) => {
+      setMenuItems((prev) =>
+        prev.map((item) =>
+          item.id === id
+            ? {
+                ...item,
+                category: draft.category,
+                name: draft.name,
+                basePrice: draft.basePrice,
+                sizePrices: draft.sizePrices,
+                defaultSize: draft.defaultSize,
+                imageUrl: draft.imageUrl,
+                artVariant: draft.artVariant,
+              }
+            : item
+        )
+      );
+
+      // Sync open-order receipt lines in real time while preserving completed historical receipts
+      setOrders((prev) =>
+        prev.map((order) => {
+          if (order.status !== 'open') return order;
+          let changed = false;
+          const updatedItems = order.items.map((line) => {
+            if (line.menuItemId !== id) return line;
+            changed = true;
+            const nextSize = draft.sizePrices
+              ? line.size ?? draft.defaultSize ?? 'Medium'
+              : undefined;
+            const nextPrice =
+              nextSize && draft.sizePrices
+                ? draft.sizePrices[nextSize]
+                : draft.basePrice;
+            return {
+              ...line,
+              category: draft.category,
+              name: draft.name,
+              size: nextSize,
+              unitPrice: nextPrice,
+            };
+          });
+          return changed ? { ...order, items: updatedItems } : order;
+        })
+      );
+
+      showNotice(`Updated "${draft.name}"`);
+    },
+    [showNotice]
+  );
+
+  const handleDeleteMenuItemFromCatalog = useCallback(
+    (id: string) => {
+      const target = menuItems.find((item) => item.id === id);
+      setMenuItems((prev) => prev.filter((item) => item.id !== id));
+      if (target) {
+        showNotice(`Deleted "${target.name}" from menu`);
+      }
+    },
+    [menuItems, showNotice]
+  );
+
+  const handleResetDefaultMenu = useCallback(() => {
+    setCategories(CATEGORIES);
+    setMenuItems(MENU_ITEMS);
+    setActiveCategory('roasted-beans');
+    showNotice('Restored default Thangam menu');
+  }, [showNotice]);
+
+  const handleSaveBrand = useCallback(
+    (nextBrand: BrandSettings) => {
+      setBrandSettings(nextBrand);
+      showNotice(`Updated brand, animation & home screen (${nextBrand.storeName})`);
+    },
+    [showNotice]
+  );
+
+  const handleResetBrand = useCallback(() => {
+    setBrandSettings(DEFAULT_BRAND_SETTINGS);
+    showNotice('Restored default Thangam Coffee logo & home screen');
+  }, [showNotice]);
+
+  // --- Currency CRUD & Active/Deactive Handlers ---
+  const handleSelectActiveCurrency = useCallback(
+    (id: string) => {
+      const target = currencies.find((c) => c.id === id);
+      if (!target) return;
+      if (!target.isActive) {
+        showNotice(`Activate ${target.code} before using it on the register.`);
+        return;
+      }
+      setActiveCurrencyId(target.id);
+      showNotice(`Switched POS currency to ${target.symbol} ${target.code}`);
+    },
+    [currencies, showNotice]
+  );
+
+  const handleAddCurrency = useCallback(
+    (draft: CurrencyDraft) => {
+      const baseSlug = slugifyId(draft.code || draft.name);
+      const uniqueId = currencies.some((c) => c.id === baseSlug)
+        ? `${baseSlug}-${Date.now().toString(36).slice(-4)}`
+        : baseSlug;
+      const created: CurrencyConfig = {
+        id: uniqueId,
+        code: draft.code,
+        name: draft.name,
+        symbol: draft.symbol,
+        decimals: draft.decimals,
+        symbolPosition: draft.symbolPosition,
+        isActive: draft.isActive,
+      };
+      setCurrencies((prev) => [...prev, created]);
+      showNotice(`Added currency ${created.symbol} ${created.code}`);
+    },
+    [currencies, showNotice]
+  );
+
+  const handleUpdateCurrency = useCallback(
+    (id: string, draft: CurrencyDraft) => {
+      const nextList = currencies.map((c) =>
+        c.id === id
+          ? {
+              ...c,
+              code: draft.code,
+              name: draft.name,
+              symbol: draft.symbol,
+              decimals: draft.decimals,
+              symbolPosition: draft.symbolPosition,
+              isActive: draft.isActive,
+            }
+          : c
+      );
+      setCurrencies(nextList);
+      if (id === activeCurrency.id && !draft.isActive) {
+        const fallback = nextList.find((c) => c.isActive);
+        if (fallback) {
+          setActiveCurrencyId(fallback.id);
+        }
+      }
+      showNotice(`Updated currency ${draft.symbol} ${draft.code}`);
+    },
+    [activeCurrency.id, currencies, showNotice]
+  );
+
+  const handleToggleCurrencyActive = useCallback(
+    (id: string) => {
+      const target = currencies.find((c) => c.id === id);
+      if (!target) return;
+      const activeList = currencies.filter((c) => c.isActive);
+      if (target.isActive && activeList.length <= 1) {
+        showNotice('At least one currency must remain Active.');
+        return;
+      }
+
+      const nextActive = !target.isActive;
+      const updated = currencies.map((c) =>
+        c.id === id ? { ...c, isActive: nextActive } : c
+      );
+      setCurrencies(updated);
+
+      if (!nextActive && id === activeCurrency.id) {
+        const fallback = updated.find((c) => c.isActive);
+        if (fallback) {
+          setActiveCurrencyId(fallback.id);
+          showNotice(
+            `Deactivated ${target.code} · Switched active currency to ${fallback.symbol} ${fallback.code}`
+          );
+          return;
+        }
+      }
+      showNotice(
+        nextActive
+          ? `Activated currency ${target.symbol} ${target.code}`
+          : `Deactivated currency ${target.symbol} ${target.code}`
+      );
+    },
+    [activeCurrency.id, currencies, showNotice]
+  );
+
+  const handleDeleteCurrency = useCallback(
+    (id: string) => {
+      const target = currencies.find((c) => c.id === id);
+      if (!target) return;
+      const remaining = currencies.filter((c) => c.id !== id);
+      if (!remaining.some((c) => c.isActive)) {
+        showNotice('Cannot delete the last remaining active currency.');
+        return;
+      }
+      setCurrencies(remaining);
+      if (id === activeCurrency.id) {
+        const fallback = remaining.find((c) => c.isActive);
+        if (fallback) {
+          setActiveCurrencyId(fallback.id);
+        }
+      }
+      showNotice(`Deleted currency ${target.symbol} ${target.code}`);
+    },
+    [activeCurrency.id, currencies, showNotice]
+  );
+
+  const handleResetDefaultCurrencies = useCallback(() => {
+    setCurrencies(DEFAULT_CURRENCIES);
+    setActiveCurrencyId(DEFAULT_CURRENCIES[0].id);
+    showNotice('Restored default currencies');
+  }, [showNotice]);
+
+  const recordOrderInCustomerHistory = useCallback(
+    (orderToRecord: Order, timestamp: string) => {
+      if (!orderToRecord.customerId || orderToRecord.items.length === 0) return;
+      const orderTotals = calculateOrderTotals(
+        orderToRecord.items,
+        orderToRecord.paidInput,
+        orderToRecord.taxRatePercent ?? taxPercent,
+        orderToRecord.discountPercent ?? 0
+      );
+      const summaryNames = orderToRecord.items.map((item) => item.name);
+      const summary =
+        summaryNames.length <= 2
+          ? summaryNames.join(', ')
+          : `${summaryNames.slice(0, 2).join(', ')} +${summaryNames.length - 2}`;
+
+      const record: CustomerOrderRecord = {
+        orderNumber: orderToRecord.orderNumber,
+        total: orderTotals.total,
+        itemCount: orderToRecord.items.length,
+        timestamp,
+        summary,
+      };
+
+      setCustomers((prev) =>
+        prev.map((customer) => {
+          if (customer.id !== orderToRecord.customerId) return customer;
+          const filtered = customer.orderHistory.filter(
+            (r) => r.orderNumber !== record.orderNumber
+          );
+          return {
+            ...customer,
+            orderHistory: [record, ...filtered].slice(0, 30),
+          };
+        })
+      );
+    },
+    [taxPercent]
+  );
+
+  const handleSelectCustomer = useCallback(
+    (customer: CustomerProfile | null) => {
+      updateCurrentOrder((order) => ({
+        ...order,
+        customerId: customer?.id,
+        customerName: customer?.name,
+        customerPhone: customer?.phone,
+      }));
+      if (customer) {
+        showNotice(`Assigned ${customer.name} to Order #${currentOrder.orderNumber}`);
+      } else {
+        showNotice(`Removed customer from Order #${currentOrder.orderNumber}`);
+      }
+    },
+    [currentOrder.orderNumber, showNotice, updateCurrentOrder]
+  );
+
+  const handleAddCustomer = useCallback(
+    (rawName: string, rawPhone: string): CustomerProfile | null => {
+      const name = rawName.trim();
+      const phone = rawPhone.trim();
+      if (!name && !phone) {
+        showNotice('Enter a customer name or phone number.');
+        return null;
+      }
+
+      const normalizedDigits = phone.replace(/\D/g, '');
+      const existing = customers.find(
+        (c) =>
+          (normalizedDigits.length >= 4 &&
+            c.phone.replace(/\D/g, '') === normalizedDigits) ||
+          (name !== '' && c.name.toLowerCase() === name.toLowerCase())
+      );
+
+      if (existing) {
+        handleSelectCustomer(existing);
+        return existing;
+      }
+
+      const created: CustomerProfile = {
+        id: createUid('cust'),
+        name: name || phone,
+        phone,
+        createdAt: formatTimestampWithSeconds(),
+        orderHistory: [],
+      };
+      setCustomers((prev) => [created, ...prev]);
+      updateCurrentOrder((order) => ({
+        ...order,
+        customerId: created.id,
+        customerName: created.name,
+        customerPhone: created.phone,
+      }));
+      showNotice(`Added customer "${created.name}"`);
+      return created;
+    },
+    [customers, handleSelectCustomer, showNotice, updateCurrentOrder]
+  );
+
+  const handleLoadOrder = useCallback(
+    (orderNumber: number) => {
+      const target = orders.find((o) => o.orderNumber === orderNumber);
+      if (!target) return;
+      setActiveOrderNumber(target.orderNumber);
+      const lastItem = target.items[target.items.length - 1] ?? null;
+      setSelectedLineId(lastItem ? lastItem.id : null);
+      if (lastItem) {
+        setActiveCategory(lastItem.category);
+      }
+      showNotice(`Loaded Order #${target.orderNumber}`);
+    },
+    [orders, showNotice]
+  );
+
+  const handleNextOrder = useCallback(() => {
+    const nowDate = new Date();
+    const nowStamp = formatTimestampWithSeconds(nowDate);
+    const nowMs = nowDate.getTime();
+    if (currentOrder.items.length > 0 && currentOrder.customerId) {
+      recordOrderInCustomerHistory(currentOrder, nowStamp);
+    }
+
+    const maxOrderNum = orders.reduce(
+      (max, o) => Math.max(max, o.orderNumber),
+      activeOrderNumber
+    );
+    const nextOrderNumber = maxOrderNum + 1;
+
+    const newOrder: Order = {
+      orderNumber: nextOrderNumber,
+      registerNumber: currentOrder.registerNumber || DEFAULT_REGISTER_NUMBER,
+      location: currentOrder.location,
+      paymentType: 'Cash',
+      items: [],
+      paidInput: '',
+      taxRatePercent: taxPercent,
+      discountPercent: 0,
+      employeeId: activeShift?.employeeId,
+      employeeRole: activeShift?.role,
+      createdAt: nowStamp,
+      status: 'open',
+    };
+
+    setOrders((prev) => {
+      const updatedPrev = prev.map((o) =>
+        o.orderNumber === activeOrderNumber && o.items.length > 0
+          ? {
+              ...o,
+              employeeId: activeShift?.employeeId ?? o.employeeId,
+              employeeRole: activeShift?.role ?? o.employeeRole,
+              createdAt: o.status === 'open' ? nowStamp : o.createdAt,
+              completedAt: o.status === 'open' ? nowMs : o.completedAt ?? nowMs,
+              status: 'completed' as const,
+            }
+          : o
+      );
+      return [...updatedPrev, newOrder];
+    });
+    setActiveOrderNumber(nextOrderNumber);
+    setSelectedLineId(null);
+    setShowPrintModal(false);
+    showNotice(`Started Order #${nextOrderNumber}`);
+  }, [
+    activeOrderNumber,
+    activeShift,
+    currentOrder,
+    orders,
+    recordOrderInCustomerHistory,
+    showNotice,
+    taxPercent,
+  ]);
+
+  const handleVoidOrder = useCallback(() => {
+    if (currentOrder.status !== 'open') {
+      showNotice(
+        `Order #${currentOrder.orderNumber} is already completed and cannot be voided.`
+      );
+      return;
+    }
+
+    if (printTimerRef.current !== null) {
+      window.clearTimeout(printTimerRef.current);
+      printTimerRef.current = null;
+    }
+
+    const voidedOrderNumber = currentOrder.orderNumber;
+    const remainingOrders = orders.filter(
+      (o) => o.orderNumber !== voidedOrderNumber
+    );
+    const remainingOpenOrders = remainingOrders
+      .filter((o) => o.status === 'open')
+      .sort((a, b) => b.orderNumber - a.orderNumber);
+
+    setShowPrintModal(false);
+    setIsPrintingReceipt(false);
+
+    if (remainingOpenOrders.length > 0) {
+      const nextActive = remainingOpenOrders[0];
+      setOrders(remainingOrders);
+      setActiveOrderNumber(nextActive.orderNumber);
+      const lastLine = nextActive.items[nextActive.items.length - 1] ?? null;
+      setSelectedLineId(lastLine ? lastLine.id : null);
+      if (lastLine) {
+        setActiveCategory(lastLine.category);
+      }
+      showNotice(
+        `Order #${voidedOrderNumber} permanently voided · Active: Order #${nextActive.orderNumber}`
+      );
+      return;
+    }
+
+    const maxOrderNum = remainingOrders.reduce(
+      (max, o) => Math.max(max, o.orderNumber),
+      voidedOrderNumber
+    );
+    const freshOrderNumber = maxOrderNum + 1;
+    const freshOrder: Order = {
+      orderNumber: freshOrderNumber,
+      registerNumber: currentOrder.registerNumber || DEFAULT_REGISTER_NUMBER,
+      location: currentOrder.location,
+      paymentType: 'Cash',
+      items: [],
+      paidInput: '',
+      taxRatePercent: taxPercent,
+      discountPercent: 0,
+      createdAt: formatTimestampWithSeconds(),
+      status: 'open',
+    };
+
+    setOrders([...remainingOrders, freshOrder]);
+    setActiveOrderNumber(freshOrderNumber);
+    setSelectedLineId(null);
+    showNotice(`Order #${voidedOrderNumber} permanently voided`);
+  }, [
+    currentOrder.location,
+    currentOrder.orderNumber,
+    currentOrder.registerNumber,
+    currentOrder.status,
+    orders,
+    showNotice,
+    taxPercent,
+  ]);
+
+  const handlePrintOrder = useCallback(() => {
+    if (currentOrder.items.length === 0) {
+      showNotice('Add at least one item before printing the order.');
+      return;
+    }
+    const nowDate = new Date();
+    const printStamp = formatTimestampWithSeconds(nowDate);
+    const nowMs = nowDate.getTime();
+    setLiveTimestamp(printStamp);
+    const isNowCompleted = totals.paid >= totals.total;
+    if (isNowCompleted && currentOrder.customerId) {
+      recordOrderInCustomerHistory(currentOrder, printStamp);
+    }
+    updateCurrentOrder((order) => ({
+      ...order,
+      employeeId: activeShift?.employeeId ?? order.employeeId,
+      employeeRole: activeShift?.role ?? order.employeeRole,
+      createdAt: order.status === 'open' ? printStamp : order.createdAt,
+      completedAt:
+        isNowCompleted
+          ? order.status === 'open'
+            ? nowMs
+            : order.completedAt ?? nowMs
+          : order.completedAt,
+      printedAt: printStamp,
+      status: isNowCompleted ? 'completed' : order.status,
+    }));
+
+    playPrintReceiptSound();
+    setIsPrintingReceipt(true);
+    showNotice(`Printing Order #${currentOrder.orderNumber}...`);
+
+    if (printTimerRef.current !== null) {
+      window.clearTimeout(printTimerRef.current);
+    }
+    printTimerRef.current = window.setTimeout(() => {
+      setIsPrintingReceipt(false);
+      setShowPrintModal(true);
+      printTimerRef.current = null;
+    }, 680);
+  }, [
+    activeShift,
+    currentOrder,
+    recordOrderInCustomerHistory,
+    showNotice,
+    totals.paid,
+    totals.total,
+    updateCurrentOrder,
+  ]);
+
+  const handleConfirmBrowserPrint = useCallback(() => {
+    const nowDate = new Date();
+    const exactPrintStamp = formatTimestampWithSeconds(nowDate);
+    const nowMs = nowDate.getTime();
+    const printedOrderNumber = currentOrder.orderNumber;
+    setLiveTimestamp(exactPrintStamp);
+    if (currentOrder.customerId && currentOrder.items.length > 0) {
+      recordOrderInCustomerHistory(currentOrder, exactPrintStamp);
+    }
+    updateCurrentOrder((order) => ({
+      ...order,
+      employeeId: activeShift?.employeeId ?? order.employeeId,
+      employeeRole: activeShift?.role ?? order.employeeRole,
+      createdAt: order.status === 'open' ? exactPrintStamp : order.createdAt,
+      completedAt:
+        order.status === 'open' ? nowMs : order.completedAt ?? nowMs,
+      printedAt: exactPrintStamp,
+      status: 'completed',
+    }));
+    playPrintReceiptSound();
+
+    let closed = false;
+    const finalizeAndCloseReceipt = () => {
+      if (closed) return;
+      closed = true;
+      window.removeEventListener('afterprint', finalizeAndCloseReceipt);
+      setShowPrintModal(false);
+
+      // Automatically close the printed receipt and advance to a fresh next order
+      const maxOrderNum = orders.reduce(
+        (max, o) => Math.max(max, o.orderNumber),
+        printedOrderNumber
+      );
+      const nextOrderNumber = maxOrderNum + 1;
+      const freshOrder: Order = {
+        orderNumber: nextOrderNumber,
+        registerNumber: currentOrder.registerNumber || DEFAULT_REGISTER_NUMBER,
+        location: currentOrder.location,
+        paymentType: 'Cash',
+        items: [],
+        paidInput: '',
+        taxRatePercent: taxPercent,
+        discountPercent: 0,
+        employeeId: activeShift?.employeeId,
+        employeeRole: activeShift?.role,
+        createdAt: formatTimestampWithSeconds(),
+        status: 'open',
+      };
+
+      setOrders((prev) =>
+        prev.some((o) => o.orderNumber === nextOrderNumber)
+          ? prev
+          : [...prev, freshOrder]
+      );
+      setActiveOrderNumber(nextOrderNumber);
+      setSelectedLineId(null);
+      showNotice(`Order #${printedOrderNumber} printed & closed`);
+    };
+
+    window.addEventListener('afterprint', finalizeAndCloseReceipt, { once: true });
+    window.requestAnimationFrame(() => {
+      window.print();
+      window.setTimeout(finalizeAndCloseReceipt, 250);
+    });
+  }, [
+    activeShift,
+    currentOrder,
+    orders,
+    recordOrderInCustomerHistory,
+    showNotice,
+    taxPercent,
+    updateCurrentOrder,
+  ]);
+
+  // Determine which add-ins are active on the currently selected line
+  const activeAddInMap = useMemo(() => {
+    const map = new Map<string, ModifierType>();
+    if (selectedLine) {
+      for (const entry of selectedLine.addIns) {
+        map.set(entry.addInId, entry.modifier);
+      }
+    }
+    return map;
+  }, [selectedLine]);
+
+  // Item info bar displays selected line item if present, else nothing/dash
+  const infoItemName = selectedLine?.name ?? '—';
+  const infoSize = selectedLine?.size ?? '';
+  const infoPrice = selectedLine ? formatCurrency(selectedLine.unitPrice) : '—';
+  const isTabletOrderView = mobileTab === 'menu' || mobileTab === 'customize';
+  const isTabletPayView = mobileTab === 'receipt' || mobileTab === 'checkout';
+
+  const homeThemeClass =
+    HOME_THEME_BACKGROUNDS[brandSettings.homeTheme ?? 'warm-latte'] ??
+    HOME_THEME_BACKGROUNDS['warm-latte'];
+  const isShowcaseHeader = brandSettings.headerStyle === 'showcase';
+
+  return (
+    <div
+      className={`min-h-screen w-full bg-gradient-to-b ${homeThemeClass} text-[#3d2415] flex flex-col transition-colors duration-300`}
+    >
+      {/* Main POS Terminal Board */}
+      <div className="w-full max-w-[1440px] mx-auto px-2.5 sm:px-5 pt-2.5 sm:pt-3 pb-24 xl:pb-3 flex-1 flex flex-col">
+        {/* Optional Customizable Home Screen Welcome Banner */}
+        {brandSettings.showHomeBanner && brandSettings.homeBannerText?.trim() && (
+          <div className="mb-2 px-3.5 py-1.5 rounded-lg bg-[#4a2b1a] text-[#fdf6ee] text-[12px] font-semibold tracking-wide text-center shadow-xs">
+            {brandSettings.homeBannerText.trim()}
+          </div>
+        )}
+
+        {/* Top Brand Header — Responsive across Phone, Tablet & Desktop */}
+        <header
+          className={`flex flex-col ${
+            isShowcaseHeader ? 'gap-2.5' : 'xl:flex-row xl:items-center xl:justify-between gap-2.5'
+          } pb-2.5 sm:pb-3 pt-0.5`}
+        >
+          {/* Center Brand Logo & Animated POS Title */}
+          <div
+            className={`${
+              isShowcaseHeader
+                ? 'order-1 w-full rounded-xl bg-white/45 border border-[#ccb49a] py-2 px-3 shadow-2xs'
+                : 'order-1 xl:order-2'
+            } flex items-center justify-center`}
+          >
+            {isManagerOrSuperAdmin ? (
+              <button
+                type="button"
+                onClick={() => setShowBrandModal(true)}
+                title="Click to customize logo, brand title animation & home screen"
+                aria-label="Customize store logo, animation, and home screen"
+                className="group inline-flex items-center gap-2.5 sm:gap-3.5 px-2.5 py-1 rounded-xl hover:bg-[#eadcc9]/70 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#8f6545] transition-colors cursor-pointer max-w-full"
+              >
+                <span className="relative shrink-0">
+                  <FreddersEmblem
+                    brand={brandSettings}
+                    className={`${
+                      isShowcaseHeader
+                        ? 'w-12 h-12 sm:w-14 sm:h-14'
+                        : 'w-10 h-10 sm:w-11 sm:h-11'
+                    } drop-shadow-xs`}
+                  />
+                  <span
+                    aria-hidden="true"
+                    className="absolute -bottom-0.5 -right-0.5 w-4 h-4 rounded-full bg-[#4a2b1a] text-[#fdf6ee] border border-[#f6efe6] flex items-center justify-center shadow-xs group-hover:scale-110 transition-transform"
+                  >
+                    <Pencil className="w-2.5 h-2.5" />
+                  </span>
+                </span>
+                <h1 className="sr-only">
+                  {brandSettings.storeName} — {brandSettings.posTitle}
+                </h1>
+                <AnimatedBrandTitle
+                  storeName={brandSettings.storeName}
+                  posTitle={brandSettings.posTitle}
+                  animation={brandSettings.titleAnimation ?? 'shimmer'}
+                />
+              </button>
+            ) : (
+              <div className="inline-flex items-center gap-2.5 sm:gap-3.5 px-2.5 py-1 max-w-full">
+                <span className="relative shrink-0">
+                  <FreddersEmblem
+                    brand={brandSettings}
+                    className={`${
+                      isShowcaseHeader
+                        ? 'w-12 h-12 sm:w-14 sm:h-14'
+                        : 'w-10 h-10 sm:w-11 sm:h-11'
+                    } drop-shadow-xs`}
+                  />
+                </span>
+                <h1 className="sr-only">
+                  {brandSettings.storeName} — {brandSettings.posTitle}
+                </h1>
+                <AnimatedBrandTitle
+                  storeName={brandSettings.storeName}
+                  posTitle={brandSettings.posTitle}
+                  animation={brandSettings.titleAnimation ?? 'shimmer'}
+                />
+              </div>
+            )}
+          </div>
+
+          {/* Left Shift Controls & Right Management Actions (Manager & Super Admin Only) */}
+          <div
+            className={`order-2 ${
+              isShowcaseHeader
+                ? 'flex flex-wrap items-center justify-between gap-2'
+                : 'xl:order-1 flex flex-wrap items-center justify-between gap-2 xl:contents'
+            }`}
+          >
+            <div className="flex items-center shrink-0 xl:order-1">
+              <EmployeeShiftControl
+                activeShift={activeShift}
+                shiftLog={shiftLog}
+                eodCount={eodReports.length}
+                onRequestClockIn={handleRequestClockIn}
+                onCheckoutToEod={handleCheckoutToEod}
+                onOpenEod={() => {
+                  setEodOpenedByCheckout(false);
+                  setShowEodModal(true);
+                }}
+                onNotify={showNotice}
+              />
+            </div>
+
+            {isManagerOrSuperAdmin ? (
+              <div className="flex items-center justify-end gap-1.5 sm:gap-2 shrink-0 xl:order-3 flex-wrap">
+                <button
+                  type="button"
+                  onClick={() => setShowCurrencyModal(true)}
+                  title="Add, edit, activate/deactivate, delete or switch currency"
+                  className="pos-tile h-9 px-2.5 sm:px-3 rounded-lg flex items-center gap-1.5 text-[12px] sm:text-[12.5px] font-bold text-[#442818] cursor-pointer whitespace-nowrap shrink-0"
+                >
+                  <Coins
+                    className="w-3.5 h-3.5 text-[#5c3620] shrink-0"
+                    strokeWidth={2.2}
+                  />
+                  <span className="font-mono">
+                    {activeCurrency.symbol} {activeCurrency.code}
+                  </span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => setShowBrandModal(true)}
+                  title="Change store logo, title animation & home screen"
+                  className="pos-tile h-9 px-2.5 sm:px-3 rounded-lg flex items-center gap-1.5 text-[12px] sm:text-[12.5px] font-bold text-[#442818] cursor-pointer whitespace-nowrap shrink-0"
+                >
+                  <Pencil
+                    className="w-3.5 h-3.5 text-[#5c3620] shrink-0"
+                    strokeWidth={2.3}
+                  />
+                  <span className="hidden sm:inline">Home &amp; Logo</span>
+                  <span className="sm:hidden">Logo</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => setShowMenuManager(true)}
+                  className="pos-tile h-9 px-2.5 sm:px-3 rounded-lg flex items-center gap-1.5 text-[12px] sm:text-[12.5px] font-bold text-[#442818] cursor-pointer whitespace-nowrap shrink-0"
+                >
+                  <SlidersHorizontal
+                    className="w-4 h-4 text-[#5c3620] shrink-0"
+                    strokeWidth={2.2}
+                  />
+                  <span className="hidden sm:inline">Manage Menu</span>
+                  <span className="sm:hidden">Menu</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSummaryRefreshToken((n) => n + 1);
+                    setShowSalesSummary(true);
+                  }}
+                  className="pos-tile h-9 px-2.5 sm:px-3 rounded-lg flex items-center gap-1.5 text-[12px] sm:text-[12.5px] font-bold text-[#442818] cursor-pointer whitespace-nowrap shrink-0"
+                >
+                  <BarChart3
+                    className="w-4 h-4 text-[#5c3620] shrink-0"
+                    strokeWidth={2.2}
+                  />
+                  <span className="hidden sm:inline">Sales Summary</span>
+                  <span className="sm:hidden">Sales</span>
+                </button>
+              </div>
+            ) : (
+              <div
+                aria-hidden="true"
+                className="hidden xl:block xl:order-3 xl:min-w-[260px]"
+              />
+            )}
+          </div>
+        </header>
+
+        {/* 5-Column POS Operational Grid — Adapts cleanly to Mobile Tabs, Tablet Split, and Full Desktop */}
+        <main className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-[126px_minmax(240px,1.08fr)_minmax(235px,0.96fr)_minmax(290px,1.18fr)_206px] gap-3 sm:gap-3.5 flex-1 items-stretch">
+          {/* COLUMN 1: Category Rail */}
+          <nav
+            aria-label="Menu categories"
+            className={`${
+              mobileTab === 'menu' ? 'flex' : 'hidden'
+            } ${
+              isTabletOrderView ? 'md:grid' : 'md:hidden'
+            } xl:grid overflow-x-auto md:overflow-x-visible md:col-span-2 xl:col-span-1 md:grid-cols-6 xl:grid-cols-1 gap-2 sm:gap-2.5 content-start pb-1 md:pb-0 xl:max-h-[690px] xl:overflow-y-auto pos-scroll pr-0.5`}
+          >
+            {categories.map((category) => {
+              const isActive = category.id === activeCategoryConfig.id;
+              return (
+                <button
+                  key={category.id}
+                  type="button"
+                  onClick={() => setActiveCategory(category.id)}
+                  aria-pressed={isActive}
+                  className={`rounded-xl px-2.5 py-2 sm:py-2.5 min-w-[82px] md:min-w-0 min-h-[76px] md:min-h-[88px] xl:min-h-[104px] shrink-0 flex flex-col items-center justify-center gap-1 sm:gap-1.5 cursor-pointer ${
+                    isActive ? 'pos-tile-active' : 'pos-tile'
+                  }`}
+                >
+                  <CategoryIcon
+                    category={category.id}
+                    iconKey={category.iconKey}
+                    imageUrl={category.imageUrl}
+                    label={category.label}
+                    className="w-8 h-8 sm:w-10 sm:h-10 shrink-0"
+                  />
+                  <span className="text-[12px] sm:text-[13px] font-semibold text-[#472918] leading-tight text-center">
+                    {category.label}
+                  </span>
+                </button>
+              );
+            })}
+          </nav>
+
+          {/* COLUMN 2: 2x5 Menu Product Grid */}
+          <section
+            aria-label={`${activeCategoryConfig.label} menu items`}
+            className={`${
+              mobileTab === 'menu' ? 'grid' : 'hidden'
+            } ${
+              isTabletOrderView ? 'md:grid' : 'md:hidden'
+            } xl:grid grid-cols-2 sm:grid-cols-3 md:grid-cols-2 gap-2.5 content-start xl:max-h-[690px] xl:overflow-y-auto pos-scroll pr-0.5`}
+          >
+            {/* Mobile quick-jump bar for customizing the most recently tapped item */}
+            {selectedLine && (
+              <div className="col-span-2 sm:col-span-3 md:hidden pos-panel rounded-lg px-3 py-2 flex items-center justify-between gap-2">
+                <div className="min-w-0">
+                  <div className="text-[10.5px] font-semibold uppercase tracking-wide text-[#75553e]">
+                    Active Item
+                  </div>
+                  <div className="text-[13px] font-bold text-[#3d2415] truncate">
+                    {selectedLine.name}
+                    {selectedLine.size ? ` · ${selectedLine.size}` : ''}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setMobileTab('customize')}
+                  className="px-3 py-1.5 rounded-lg bg-[#4a2b1a] text-[#fdf6ee] text-[12px] font-semibold shrink-0 cursor-pointer"
+                >
+                  Size &amp; Add-Ins
+                </button>
+              </div>
+            )}
+
+            {categoryMenuItems.length === 0 ? (
+              <div className="col-span-2 sm:col-span-3 md:col-span-2 pos-panel rounded-xl py-14 px-4 flex flex-col items-center justify-center text-center gap-2.5">
+                <p className="text-[14px] font-semibold text-[#472918]">
+                  No items in {activeCategoryConfig.label} yet
+                </p>
+                <p className="text-[12px] text-[#75553e] max-w-[220px]">
+                  {isManagerOrSuperAdmin
+                    ? 'Add your first product to start ringing up orders in this category.'
+                    : 'Ask a Manager or Super Admin to add products to this category.'}
+                </p>
+                {isManagerOrSuperAdmin && (
+                  <button
+                    type="button"
+                    onClick={() => setShowMenuManager(true)}
+                    className="mt-1 px-3.5 py-2 rounded-lg bg-[#4a2b1a] hover:bg-[#3a2113] text-[#fdf6ee] text-[12px] font-semibold flex items-center gap-1.5 transition-colors cursor-pointer"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                    <span>Add Menu Item</span>
+                  </button>
+                )}
+              </div>
+            ) : (
+              categoryMenuItems.map((item) => {
+                const isSelected = selectedLine?.menuItemId === item.id;
+                const displayPrice = item.sizePrices
+                  ? item.sizePrices[preferredSize]
+                  : item.basePrice;
+
+                return (
+                  <button
+                    key={item.id}
+                    type="button"
+                    onClick={() => handleAddMenuItem(item)}
+                    className={`group rounded-xl px-2.5 py-2.5 min-h-[112px] sm:min-h-[118px] xl:min-h-[127px] flex flex-col items-center justify-between text-center cursor-pointer relative ${
+                      isSelected ? 'pos-tile-active' : 'pos-tile'
+                    }`}
+                  >
+                    <span className="absolute top-1.5 right-2 text-[10.5px] font-mono font-semibold tabular-nums text-[#7b583e] opacity-80 group-hover:opacity-100">
+                      {formatCurrency(displayPrice)}
+                    </span>
+                    <div className="flex-1 flex items-center justify-center pt-2">
+                      <ProductArtwork item={item} />
+                    </div>
+                    <span className="text-[13px] font-medium text-[#3e2415] leading-snug line-clamp-2 w-full pt-1">
+                      {item.name}
+                    </span>
+                  </button>
+                );
+              })
+            )}
+          </section>
+
+          {/* COLUMN 3: SIZE, Selected Item Details & ADD-INS */}
+          <section
+            aria-label="Item customization"
+            className={`${
+              mobileTab === 'customize' ? 'flex' : 'hidden'
+            } ${
+              isTabletOrderView ? 'md:flex' : 'md:hidden'
+            } xl:flex flex-col gap-2.5`}
+          >
+            {/* SIZE Panel */}
+            <div className="pos-panel rounded-xl p-2.5 min-h-[118px] flex flex-col">
+              <h2 className="text-center text-[12px] font-bold tracking-[0.06em] text-[#55341f] mb-2">
+                SIZE
+              </h2>
+
+              {activeCategoryConfig.hasSizes ? (
+                <div className="grid grid-cols-3 gap-2 flex-1 items-center">
+                  {SIZES.map((size) => {
+                    const currentSize =
+                      selectedLine && selectedLine.category === activeCategory
+                        ? selectedLine.size
+                        : preferredSize;
+                    const isSizeActive = currentSize === size;
+                    const priceForSize =
+                      selectedMenuItem &&
+                      selectedMenuItem.category === activeCategory &&
+                      selectedMenuItem.sizePrices
+                        ? selectedMenuItem.sizePrices[size]
+                        : null;
+
+                    return (
+                      <button
+                        key={size}
+                        type="button"
+                        onClick={() => handleSelectSize(size)}
+                        aria-pressed={isSizeActive}
+                        className={`rounded-lg py-2.5 px-1.5 flex flex-col items-center justify-center gap-0.5 cursor-pointer ${
+                          isSizeActive ? 'pos-tile-active' : 'pos-tile'
+                        }`}
+                      >
+                        <span className="text-[12.5px] font-bold text-[#422616]">
+                          {size}
+                        </span>
+                        {priceForSize !== null && (
+                          <span className="text-[11px] font-mono tabular-nums text-[#6d4a32]">
+                            {formatCurrency(priceForSize)}
+                          </span>
+                        )}
+                      </button>
+                    );
+                  })}
+                </div>
+              ) : (
+                <div className="flex-1 flex items-center justify-center">
+                  <span className="text-[11.5px] text-[#9b826d] italic">
+                    Standard single size
+                  </span>
+                </div>
+              )}
+            </div>
+
+            {/* Selected Item Summary Box */}
+            <div className="pos-panel rounded-lg px-3 py-2 text-[12.5px] leading-snug text-[#3d2415]">
+              <div className="flex items-center gap-1.5 truncate">
+                <span className="font-semibold text-[#5a3924]">Item:</span>
+                <span className="font-medium truncate">{infoItemName}</span>
+              </div>
+              <div className="flex items-center justify-between gap-2 mt-1">
+                <div className="flex items-center gap-1.5">
+                  <span className="font-semibold text-[#5a3924]">Size:</span>
+                  <span>{infoSize}</span>
+                </div>
+                <div className="flex items-center gap-1.5">
+                  <span className="font-semibold text-[#5a3924]">Price:</span>
+                  <span className="font-mono font-semibold tabular-nums">
+                    {infoPrice}
+                  </span>
+                </div>
+              </div>
+            </div>
+
+            {/* ADD-INS Panel */}
+            <div className="pos-panel rounded-xl p-2.5 flex-1 flex flex-col">
+              <h2 className="text-center text-[12px] font-bold tracking-[0.06em] text-[#55341f] mb-2">
+                ADD-INS
+              </h2>
+
+              {/* Modifier Prefix Bar: No | Add | Lite | Extra */}
+              <div className="grid grid-cols-4 gap-1.5 mb-2.5">
+                {MODIFIERS.map((modifier) => {
+                  const isActive = activeModifier === modifier;
+                  return (
+                    <button
+                      key={modifier}
+                      type="button"
+                      onClick={() => setActiveModifier(modifier)}
+                      aria-pressed={isActive}
+                      className={`h-8 rounded-md text-[12px] font-semibold text-[#422616] cursor-pointer whitespace-nowrap ${
+                        isActive ? 'pos-tile-active' : 'pos-tile'
+                      }`}
+                    >
+                      {modifier}
+                    </button>
+                  );
+                })}
+              </div>
+
+              {/* Add-In Options 2-Column Grid */}
+              <div className="grid grid-cols-2 gap-2 content-start overflow-y-auto pos-scroll pr-0.5 flex-1">
+                {categoryAddIns.map((addIn) => {
+                  const appliedModifier = activeAddInMap.get(addIn.id);
+                  const isApplied = Boolean(appliedModifier);
+
+                  return (
+                    <button
+                      key={addIn.id}
+                      type="button"
+                      onClick={() => handleToggleAddIn(addIn)}
+                      className={`rounded-xl px-2 py-2 min-h-[78px] flex flex-col items-center justify-between text-center cursor-pointer relative ${
+                        isApplied ? 'pos-tile-active' : 'pos-tile'
+                      }`}
+                    >
+                      {addIn.price > 0 && (
+                        <span className="absolute top-1 right-1.5 text-[10px] font-mono tabular-nums text-[#7a563c]">
+                          +{formatCurrency(addIn.price)}
+                        </span>
+                      )}
+                      {appliedModifier && (
+                        <span className="absolute top-1 left-1.5 text-[9.5px] font-bold uppercase tracking-wide text-[#5a2f18]">
+                          {appliedModifier}
+                        </span>
+                      )}
+                      <div className="flex-1 flex items-center justify-center pt-1">
+                        <AddInArtwork artKey={addIn.artKey} />
+                      </div>
+                      <span className="text-[12px] font-medium text-[#3e2415] leading-tight mt-0.5">
+                        {addIn.name}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          </section>
+
+          {/* COLUMN 4: Live Thermal Paper Receipt */}
+          <section
+            aria-label="Order receipt"
+            className={`${
+              mobileTab === 'receipt' ? 'flex' : 'hidden'
+            } ${
+              isTabletPayView ? 'md:flex' : 'md:hidden'
+            } xl:flex flex-col min-h-[480px] sm:min-h-[540px] xl:min-h-[650px]`}
+          >
+            <ThermalReceipt
+              order={currentOrder}
+              totals={totals}
+              selectedLineId={selectedLineId}
+              onSelectLine={handleSelectReceiptLine}
+              onRemoveLine={handleRemoveLine}
+              onRemoveAddIn={handleRemoveAddIn}
+              onClearAll={handleClearReceipt}
+              liveTimestamp={liveTimestamp}
+              isPrinting={isPrintingReceipt}
+              brand={brandSettings}
+            />
+          </section>
+
+          {/* COLUMN 5: Search Order, Order Summary & Cash Register Keypad */}
+          <div
+            className={`${
+              mobileTab === 'checkout' ? 'block' : 'hidden'
+            } ${isTabletPayView ? 'md:block' : 'md:hidden'} xl:block w-full`}
+          >
+            <OrderSummaryPanel
+              order={currentOrder}
+              totals={totals}
+              allOrders={orders}
+              customers={customers}
+              taxPercent={effectiveTaxPercent}
+              onChangeTaxPercent={handleChangeTaxPercent}
+              onChangeDiscountPercent={handleChangeDiscountPercent}
+              onLoadOrder={handleLoadOrder}
+              onSelectCustomer={handleSelectCustomer}
+              onAddCustomer={handleAddCustomer}
+              onChangeRegister={handleChangeRegister}
+              onChangeLocation={handleChangeLocation}
+              onChangePaymentType={handleChangePaymentType}
+              onKeypadPress={handleKeypadPress}
+              onFillExactAmount={handleFillExactAmount}
+              onPrintOrder={handlePrintOrder}
+              onNextOrder={handleNextOrder}
+              onVoidOrder={handleVoidOrder}
+            />
+          </div>
+        </main>
+      </div>
+
+      {/* Responsive Bottom Navigation Dock for Phones (< md) & Tablets (md..lg) */}
+      <nav
+        aria-label="POS workspace switcher"
+        className="fixed bottom-0 inset-x-0 z-30 xl:hidden bg-[#f6efe6]/95 backdrop-blur-md border-t border-[#c4a88c] shadow-[0_-4px_14px_rgba(54,32,18,0.12)] px-2 pt-1.5 safe-area-pb"
+      >
+        {/* Phone 4-Tab Bar */}
+        <div className="grid grid-cols-4 gap-1.5 md:hidden max-w-xl mx-auto">
+          <button
+            type="button"
+            onClick={() => setMobileTab('menu')}
+            aria-current={mobileTab === 'menu' ? 'page' : undefined}
+            className={`min-h-[48px] rounded-lg px-1.5 py-1 flex flex-col items-center justify-center gap-0.5 text-[11px] font-bold cursor-pointer ${
+              mobileTab === 'menu' ? 'pos-tile-active text-[#3a2113]' : 'pos-tile text-[#5a3924]'
+            }`}
+          >
+            <Coffee className="w-4 h-4 shrink-0" />
+            <span>Menu</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setMobileTab('customize')}
+            aria-current={mobileTab === 'customize' ? 'page' : undefined}
+            className={`min-h-[48px] rounded-lg px-1.5 py-1 flex flex-col items-center justify-center gap-0.5 text-[11px] font-bold cursor-pointer ${
+              mobileTab === 'customize' ? 'pos-tile-active text-[#3a2113]' : 'pos-tile text-[#5a3924]'
+            }`}
+          >
+            <Sliders className="w-4 h-4 shrink-0" />
+            <span>Add-Ins</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setMobileTab('receipt')}
+            aria-current={mobileTab === 'receipt' ? 'page' : undefined}
+            className={`min-h-[48px] rounded-lg px-1.5 py-1 flex flex-col items-center justify-center gap-0.5 text-[11px] font-bold cursor-pointer ${
+              mobileTab === 'receipt' ? 'pos-tile-active text-[#3a2113]' : 'pos-tile text-[#5a3924]'
+            }`}
+          >
+            <Receipt className="w-4 h-4 shrink-0" />
+            <span className="tabular-nums">
+              Receipt ({currentOrder.items.length})
+            </span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setMobileTab('checkout')}
+            aria-current={mobileTab === 'checkout' ? 'page' : undefined}
+            className={`min-h-[48px] rounded-lg px-1.5 py-1 flex flex-col items-center justify-center gap-0.5 text-[11px] font-bold cursor-pointer ${
+              mobileTab === 'checkout' ? 'pos-tile-active text-[#3a2113]' : 'pos-tile text-[#5a3924]'
+            }`}
+          >
+            <CreditCard className="w-4 h-4 shrink-0" />
+            <span className="font-mono tabular-nums">
+              {formatCurrency(totals.total)}
+            </span>
+          </button>
+        </div>
+
+        {/* Tablet 2-View Bar (md..lg) */}
+        <div className="hidden md:grid grid-cols-2 gap-2.5 max-w-2xl mx-auto">
+          <button
+            type="button"
+            onClick={() => setMobileTab('menu')}
+            aria-current={isTabletOrderView ? 'page' : undefined}
+            className={`h-11 rounded-lg px-4 flex items-center justify-center gap-2 text-[13px] font-bold cursor-pointer ${
+              isTabletOrderView ? 'pos-tile-active text-[#3a2113]' : 'pos-tile text-[#5a3924]'
+            }`}
+          >
+            <Coffee className="w-4 h-4 shrink-0" />
+            <span>Order &amp; Customize ({activeCategoryConfig.label})</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setMobileTab('checkout')}
+            aria-current={isTabletPayView ? 'page' : undefined}
+            className={`h-11 rounded-lg px-4 flex items-center justify-center gap-2 text-[13px] font-bold cursor-pointer ${
+              isTabletPayView ? 'pos-tile-active text-[#3a2113]' : 'pos-tile text-[#5a3924]'
+            }`}
+          >
+            <Receipt className="w-4 h-4 shrink-0" />
+            <span className="tabular-nums">
+              Receipt &amp; Checkout ({currentOrder.items.length} ·{' '}
+              {formatCurrency(totals.total)})
+            </span>
+          </button>
+        </div>
+      </nav>
+
+      {/* Print Preview & Confirmation Modal */}
+      {showPrintModal && (
+        <PrintReceiptModal
+          order={currentOrder}
+          totals={totals}
+          liveTimestamp={liveTimestamp}
+          brand={brandSettings}
+          onChangePaymentType={handleChangePaymentType}
+          onClose={() => setShowPrintModal(false)}
+          onConfirmPrint={handleConfirmBrowserPrint}
+          onStartNextOrder={handleNextOrder}
+        />
+      )}
+
+      {/* Manager & Super Admin Sales & Collection Summary Modal */}
+      {isManagerOrSuperAdmin && showSalesSummary && (
+        <SalesSummaryModal
+          storageKey={STORAGE_KEY}
+          categories={categories}
+          defaultTaxPercent={taxPercent}
+          refreshToken={summaryRefreshToken}
+          brand={brandSettings}
+          activeShift={activeShift}
+          eodReports={eodReports}
+          onQuickManagerLogin={handleRequestClockIn}
+          onRefresh={() => setSummaryRefreshToken((n) => n + 1)}
+          onSelectOrder={handleLoadOrder}
+          onClose={() => setShowSalesSummary(false)}
+        />
+      )}
+
+      {/* Category & Item Menu Manager Modal (Manager & Super Admin Only) */}
+      {isManagerOrSuperAdmin && showMenuManager && (
+        <MenuManagerModal
+          categories={categories}
+          menuItems={menuItems}
+          initialCategoryId={activeCategoryConfig.id}
+          onAddCategory={handleAddCategory}
+          onUpdateCategory={handleUpdateCategory}
+          onDeleteCategory={handleDeleteCategory}
+          onAddMenuItem={handleAddMenuItemToCatalog}
+          onUpdateMenuItem={handleUpdateMenuItemInCatalog}
+          onDeleteMenuItem={handleDeleteMenuItemFromCatalog}
+          onResetDefaults={handleResetDefaultMenu}
+          onClose={() => setShowMenuManager(false)}
+        />
+      )}
+
+      {/* End-of-Day (EOD) Check-Out Modal */}
+      {showEodModal && (
+        <EodCheckoutModal
+          activeShift={activeShift}
+          registerNumber={currentOrder.registerNumber || DEFAULT_REGISTER_NUMBER}
+          orders={orders}
+          defaultTaxPercent={taxPercent}
+          eodReports={eodReports}
+          brand={brandSettings}
+          triggeredByCheckout={eodOpenedByCheckout}
+          onCompleteEod={handleCompleteEodCheckout}
+          onQuickClockOut={handleClockOut}
+          onClose={() => {
+            setShowEodModal(false);
+            setEodOpenedByCheckout(false);
+          }}
+        />
+      )}
+
+      {/* Customizable Store Logo, Title Animation & Home Screen Modal (Manager & Super Admin Only) */}
+      {isManagerOrSuperAdmin && showBrandModal && (
+        <BrandSettingsModal
+          brand={brandSettings}
+          onSave={handleSaveBrand}
+          onReset={handleResetBrand}
+          onClose={() => setShowBrandModal(false)}
+        />
+      )}
+
+      {/* Currency Manager (Manager & Super Admin Only) */}
+      {isManagerOrSuperAdmin && showCurrencyModal && (
+        <CurrencySettingsModal
+          currencies={currencies}
+          activeCurrencyId={activeCurrency.id}
+          onSelectActiveCurrency={handleSelectActiveCurrency}
+          onAddCurrency={handleAddCurrency}
+          onUpdateCurrency={handleUpdateCurrency}
+          onToggleCurrencyActive={handleToggleCurrencyActive}
+          onDeleteCurrency={handleDeleteCurrency}
+          onResetDefaults={handleResetDefaultCurrencies}
+          onClose={() => setShowCurrencyModal(false)}
+        />
+      )}
+
+      {/* Mandatory Opening Cash Float Modal for Normal Staff Check-In */}
+      {pendingStaffCheckIn && (
+        <OpeningFloatModal
+          employeeId={pendingStaffCheckIn}
+          registerNumber={currentOrder.registerNumber || DEFAULT_REGISTER_NUMBER}
+          onConfirm={handleConfirmStaffOpeningFloat}
+          onCancel={() => setPendingStaffCheckIn(null)}
+        />
+      )}
+
+      {/* Non-shifting toast notification */}
+      {toastMessage && (
+        <div
+          role="status"
+          className="fixed bottom-20 xl:bottom-4 left-1/2 -translate-x-1/2 z-40 pointer-events-none bg-[#4a2b1a] text-[#fbf4ea] text-[12.5px] font-medium px-4 py-2 rounded-lg shadow-lg max-w-[92vw] text-center"
+        >
+          {toastMessage}
+        </div>
+      )}
+    </div>
+  );
+}

@@ -1,0 +1,6 @@
+{
+  "name": "Fredders Coffee Shop & Café POS",
+  "description": "Interactive point-of-sale terminal for Fredders Coffee Company with category browsing, drink and roast customization, live thermal receipt generation, order lookup, and cash register keypad.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
