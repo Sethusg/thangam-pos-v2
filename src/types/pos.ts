@@ -82,18 +82,22 @@ export interface OrderLineItem {
   name: string;
   size?: ProductSize;
   unitPrice: number;
+  quantity?: number;
   addIns: OrderLineAddIn[];
 }
 
 export interface Order {
   orderNumber: number;
   registerNumber: string;
+  branchId?: string;
   location: OrderLocation;
   paymentType: PaymentType;
   items: OrderLineItem[];
   paidInput: string;
   taxRatePercent?: number;
   discountPercent?: number;
+  serviceChargePercent?: number;
+  currencyCode?: string;
   customerId?: string;
   customerName?: string;
   customerPhone?: string;
@@ -107,13 +111,22 @@ export interface Order {
 
 export interface OrderTotals {
   subtotal: number;
+  discountedSubtotal?: number;
+  taxableBase?: number;
   tax: number;
   taxRatePercent: number;
   discountPercent: number;
   discountAmount: number;
+  serviceChargePercent?: number;
+  serviceChargeAmount?: number;
   total: number;
+  grandTotal?: number;
   paid: number;
   change: number;
+  balanceDue?: number;
+  isPaidInFull?: boolean;
+  precision?: number;
+  taxMode?: 'exclusive' | 'inclusive';
 }
 
 export type StaffRole = 'staff' | 'manager' | 'admin';

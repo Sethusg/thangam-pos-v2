@@ -10,6 +10,13 @@ import {
   OrderTotals,
   PaymentType,
 } from '../types/pos';
+import {
+  calculateLineItemTotals,
+  calculateOrderFinancials,
+  formatMoney,
+  formatSignedMoney,
+  roundMoney,
+} from '../domain/finance';
 
 export const DEFAULT_TAX_PERCENT = 8.5;
 export const TAX_RATE = DEFAULT_TAX_PERCENT / 100;
@@ -88,7 +95,13 @@ export const DEFAULT_CURRENCIES: CurrencyConfig[] = [
   },
 ];
 
-let activeCurrencyConfig: CurrencyConfig = DEFAULT_CURRENCIES[0];
+export const DEFAULT_CURRENCY_ID = 'inr';
+
+export const DEFAULT_ACTIVE_CURRENCY: CurrencyConfig =
+  DEFAULT_CURRENCIES.find((c) => c.id === DEFAULT_CURRENCY_ID) ??
+  DEFAULT_CURRENCIES[0];
+
+let activeCurrencyConfig: CurrencyConfig = DEFAULT_ACTIVE_CURRENCY;
 
 export function setActiveCurrencyConfig(currency: CurrencyConfig): void {
   activeCurrencyConfig = currency;
@@ -99,7 +112,7 @@ export function getActiveCurrencyConfig(): CurrencyConfig {
 }
 
 export function getActiveCurrencySymbol(): string {
-  return activeCurrencyConfig.symbol || '$';
+  return activeCurrencyConfig.symbol || DEFAULT_ACTIVE_CURRENCY.symbol;
 }
 
 export const CATEGORIES: CategoryConfig[] = [
@@ -660,30 +673,18 @@ export const ADD_INS: AddInOption[] = [
   { id: 'cut-in-half', name: 'Cut in Half', price: 0.0, categories: ['bakery'], artKey: 'cut-half' },
 ];
 
-export function roundCurrency(value: number): number {
-  return Math.round((value + Number.EPSILON) * 100) / 100;
+export function roundCurrency(
+  value: number,
+  precision: number = activeCurrencyConfig.decimals
+): number {
+  return roundMoney(value, precision);
 }
 
 export function formatCurrencyWithConfig(
   value: number,
   config: Pick<CurrencyConfig, 'symbol' | 'decimals' | 'symbolPosition'>
 ): string {
-  const decimals =
-    Number.isInteger(config.decimals) &&
-    config.decimals >= 0 &&
-    config.decimals <= 3
-      ? config.decimals
-      : 2;
-  const factor = Math.pow(10, decimals);
-  const rounded = Math.round((value + Number.EPSILON) * factor) / factor;
-  const isNegative = rounded < 0;
-  const absFormatted = Math.abs(rounded).toFixed(decimals);
-  const symbol = config.symbol || '$';
-  const combined =
-    config.symbolPosition === 'after'
-      ? `${absFormatted} ${symbol}`
-      : `${symbol}${absFormatted}`;
-  return isNegative ? `-${combined}` : combined;
+  return formatMoney(value, config);
 }
 
 export function formatCurrency(value: number): string {
@@ -691,15 +692,14 @@ export function formatCurrency(value: number): string {
 }
 
 export function formatSignedCurrency(value: number): string {
-  const rounded = roundCurrency(value);
-  if (rounded > 0) return `+${formatCurrency(rounded)}`;
-  if (rounded < 0) return formatCurrency(rounded);
-  return formatCurrency(0);
+  return formatSignedMoney(value, activeCurrencyConfig);
 }
 
-export function calculateLineTotal(line: OrderLineItem): number {
-  const addInsTotal = line.addIns.reduce((sum, a) => sum + a.price, 0);
-  return roundCurrency(line.unitPrice + addInsTotal);
+export function calculateLineTotal(
+  line: OrderLineItem,
+  precision: number = activeCurrencyConfig.decimals
+): number {
+  return calculateLineItemTotals(line, precision).lineTotal;
 }
 
 export function formatPercent(percent: number): string {
@@ -715,41 +715,19 @@ export function calculateOrderTotals(
   items: OrderLineItem[],
   paidInput: string,
   taxPercent: number = DEFAULT_TAX_PERCENT,
-  discountPercent: number = 0
+  discountPercent: number = 0,
+  serviceChargePercent: number = 0,
+  precision: number = activeCurrencyConfig.decimals
 ): OrderTotals {
-  const safeTaxPercent =
-    Number.isFinite(taxPercent) && taxPercent >= 0
-      ? Math.min(taxPercent, 100)
-      : DEFAULT_TAX_PERCENT;
-  const safeDiscountPercent =
-    Number.isFinite(discountPercent) && discountPercent >= 0
-      ? Math.min(discountPercent, 100)
-      : 0;
-  const subtotal = roundCurrency(
-    items.reduce((sum, item) => sum + calculateLineTotal(item), 0)
-  );
-  const tax = roundCurrency(subtotal * (safeTaxPercent / 100));
-  const preDiscountTotal = roundCurrency(subtotal + tax);
-  const discountAmount = roundCurrency(
-    preDiscountTotal * (safeDiscountPercent / 100)
-  );
-  const total = roundCurrency(Math.max(0, preDiscountTotal - discountAmount));
-  const parsedPaid = Number.parseFloat(paidInput);
-  const paid =
-    Number.isFinite(parsedPaid) && parsedPaid >= 0
-      ? roundCurrency(parsedPaid)
-      : 0;
-  const change = roundCurrency(paid - total);
-  return {
-    subtotal,
-    tax,
-    taxRatePercent: safeTaxPercent,
-    discountPercent: safeDiscountPercent,
-    discountAmount,
-    total,
-    paid,
-    change,
-  };
+  return calculateOrderFinancials({
+    items,
+    paidInput,
+    taxRatePercent: taxPercent,
+    discountPercent,
+    serviceChargePercent,
+    precision,
+    currencyCode: activeCurrencyConfig.code,
+  });
 }
 
 export function formatTimestamp(date: Date = new Date()): string {

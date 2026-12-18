@@ -196,7 +196,8 @@ export function EodCheckoutModal({
         order.items,
         order.paidInput,
         order.taxRatePercent ?? defaultTaxPercent,
-        order.discountPercent ?? 0
+        order.discountPercent ?? 0,
+        order.serviceChargePercent ?? 0
       );
       subtotal = roundCurrency(subtotal + t.subtotal);
       tax = roundCurrency(tax + t.tax);

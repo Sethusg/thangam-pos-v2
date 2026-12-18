@@ -240,7 +240,8 @@ export function OrderSummaryPanel({
                 saved.items,
                 saved.paidInput,
                 saved.taxRatePercent ?? taxPercent,
-                saved.discountPercent ?? 0
+                saved.discountPercent ?? 0,
+                saved.serviceChargePercent ?? 0
               );
               const isCurrent = saved.orderNumber === order.orderNumber;
               return (
@@ -536,52 +537,6 @@ export function OrderSummaryPanel({
 
           <div className="grid grid-cols-[1.05fr_1fr] border-b border-[#c5ad96]">
             <div className="px-1.5 py-1 flex items-center justify-end gap-1 font-medium text-[#4a301f] bg-[#f5ece0] border-r border-[#c5ad96]">
-              <label htmlFor="sales-tax-input" className="whitespace-nowrap">
-                Tax
-              </label>
-              <div className="inline-flex items-center bg-white border border-[#cbb49c] rounded px-1">
-                <input
-                  id="sales-tax-input"
-                  type="text"
-                  inputMode="decimal"
-                  aria-label="Sales tax percentage"
-                  value={displayedTaxValue}
-                  onFocus={() => {
-                    setTaxDraft(String(Number(totals.taxRatePercent.toFixed(2))));
-                    setIsEditingTax(true);
-                  }}
-                  onChange={(e) => {
-                    const cleaned = e.target.value.replace(/[^0-9.]/g, '');
-                    if ((cleaned.match(/\./g) || []).length > 1) return;
-                    setTaxDraft(cleaned);
-                    const parsed = Number.parseFloat(cleaned);
-                    if (Number.isFinite(parsed) && parsed >= 0 && parsed <= 100) {
-                      onChangeTaxPercent(parsed);
-                    } else if (cleaned === '') {
-                      onChangeTaxPercent(0);
-                    }
-                  }}
-                  onBlur={() => {
-                    setIsEditingTax(false);
-                    const parsed = Number.parseFloat(taxDraft);
-                    if (Number.isFinite(parsed) && parsed >= 0) {
-                      onChangeTaxPercent(Math.min(100, parsed));
-                    } else {
-                      onChangeTaxPercent(0);
-                    }
-                  }}
-                  className="w-[34px] text-right font-mono text-[11px] tabular-nums text-[#2b180e] bg-transparent focus:outline-none"
-                />
-                <span className="text-[10.5px] font-mono text-[#6f4f38]">%</span>
-              </div>
-            </div>
-            <div className="px-2 py-1 text-right font-mono tabular-nums text-[#2b180e] flex items-center justify-end">
-              {formatCurrency(totals.tax)}
-            </div>
-          </div>
-
-          <div className="grid grid-cols-[1.05fr_1fr] border-b border-[#c5ad96]">
-            <div className="px-1.5 py-1 flex items-center justify-end gap-1 font-medium text-[#4a301f] bg-[#f5ece0] border-r border-[#c5ad96]">
               <label htmlFor="order-discount-input" className="whitespace-nowrap">
                 Disc
               </label>
@@ -633,6 +588,63 @@ export function OrderSummaryPanel({
               {totals.discountAmount > 0
                 ? formatCurrency(-totals.discountAmount)
                 : formatCurrency(0)}
+            </div>
+          </div>
+
+          {(totals.serviceChargeAmount ?? 0) > 0 && (
+            <div className="grid grid-cols-[1.05fr_1fr] border-b border-[#c5ad96]">
+              <div className="px-2 py-1 text-right font-medium text-[#4a301f] bg-[#f5ece0] border-r border-[#c5ad96] whitespace-nowrap">
+                Svc ({totals.serviceChargePercent ?? 0}%)
+              </div>
+              <div className="px-2 py-1 text-right font-mono tabular-nums text-[#2b180e]">
+                {formatCurrency(totals.serviceChargeAmount ?? 0)}
+              </div>
+            </div>
+          )}
+
+          <div className="grid grid-cols-[1.05fr_1fr] border-b border-[#c5ad96]">
+            <div className="px-1.5 py-1 flex items-center justify-end gap-1 font-medium text-[#4a301f] bg-[#f5ece0] border-r border-[#c5ad96]">
+              <label htmlFor="sales-tax-input" className="whitespace-nowrap">
+                Tax
+              </label>
+              <div className="inline-flex items-center bg-white border border-[#cbb49c] rounded px-1">
+                <input
+                  id="sales-tax-input"
+                  type="text"
+                  inputMode="decimal"
+                  aria-label="Sales tax percentage"
+                  value={displayedTaxValue}
+                  onFocus={() => {
+                    setTaxDraft(String(Number(totals.taxRatePercent.toFixed(2))));
+                    setIsEditingTax(true);
+                  }}
+                  onChange={(e) => {
+                    const cleaned = e.target.value.replace(/[^0-9.]/g, '');
+                    if ((cleaned.match(/\./g) || []).length > 1) return;
+                    setTaxDraft(cleaned);
+                    const parsed = Number.parseFloat(cleaned);
+                    if (Number.isFinite(parsed) && parsed >= 0 && parsed <= 100) {
+                      onChangeTaxPercent(parsed);
+                    } else if (cleaned === '') {
+                      onChangeTaxPercent(0);
+                    }
+                  }}
+                  onBlur={() => {
+                    setIsEditingTax(false);
+                    const parsed = Number.parseFloat(taxDraft);
+                    if (Number.isFinite(parsed) && parsed >= 0) {
+                      onChangeTaxPercent(Math.min(100, parsed));
+                    } else {
+                      onChangeTaxPercent(0);
+                    }
+                  }}
+                  className="w-[34px] text-right font-mono text-[11px] tabular-nums text-[#2b180e] bg-transparent focus:outline-none"
+                />
+                <span className="text-[10.5px] font-mono text-[#6f4f38]">%</span>
+              </div>
+            </div>
+            <div className="px-2 py-1 text-right font-mono tabular-nums text-[#2b180e] flex items-center justify-end">
+              {formatCurrency(totals.tax)}
             </div>
           </div>
 

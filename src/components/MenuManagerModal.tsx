@@ -10,7 +10,11 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
-import { formatCurrency, roundCurrency } from '../data/menuData';
+import {
+  formatCurrency,
+  getActiveCurrencySymbol,
+  roundCurrency,
+} from '../data/menuData';
 import {
   CategoryConfig,
   CategoryIconKey,
@@ -825,8 +829,8 @@ export function MenuManagerModal({
                     <p className="text-[11px] text-[#6d4c35] truncate">
                       {selectedFormCategory?.label ?? 'Category'} ·{' '}
                       {selectedFormCategory?.hasSizes
-                        ? `$${mediumPrice || '0.00'} (Med)`
-                        : `$${singlePrice || '0.00'}`}
+                        ? `${formatCurrency(Number.parseFloat(mediumPrice) || 0)} (Med)`
+                        : formatCurrency(Number.parseFloat(singlePrice) || 0)}
                     </p>
                     <div className="flex flex-wrap items-center gap-1.5 mt-1.5">
                       <input
@@ -902,7 +906,7 @@ export function MenuManagerModal({
                 {selectedFormCategory?.hasSizes ? (
                   <div>
                     <span className="block text-[12px] font-semibold text-[#553520] mb-1">
-                      Size Prices ($)
+                      Size Prices ({getActiveCurrencySymbol()})
                     </span>
                     <div className="grid grid-cols-3 gap-2">
                       <div>
@@ -964,7 +968,7 @@ export function MenuManagerModal({
                       htmlFor="price-single"
                       className="block text-[12px] font-semibold text-[#553520] mb-1"
                     >
-                      Unit Price ($)
+                      Unit Price ({getActiveCurrencySymbol()})
                     </label>
                     <input
                       id="price-single"

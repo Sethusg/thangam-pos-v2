@@ -3,9 +3,11 @@ import { Banknote, CheckCircle2, Clock, User, X } from 'lucide-react';
 import {
   formatCurrency,
   formatTimestampWithSeconds,
+  getActiveCurrencyConfig,
   getActiveCurrencySymbol,
   roundCurrency,
 } from '../data/menuData';
+import { clampPrecision } from '../domain/finance';
 
 interface OpeningFloatModalProps {
   employeeId: string;
@@ -45,7 +47,9 @@ export function OpeningFloatModal({
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [onCancel]);
 
+  const currencyConfig = getActiveCurrencyConfig();
   const currencySymbol = getActiveCurrencySymbol();
+  const activeDecimals = clampPrecision(currencyConfig.decimals);
   const parsedValue = Number.parseFloat(floatInput);
   const isValidAmount = Number.isFinite(parsedValue) && parsedValue > 0;
 
@@ -153,9 +157,10 @@ export function OpeningFloatModal({
                 value={floatInput}
                 onChange={(e) => {
                   const cleaned = e.target.value.replace(/[^0-9.]/g, '');
+                  if (activeDecimals === 0 && cleaned.includes('.')) return;
                   if ((cleaned.match(/\./g) || []).length > 1) return;
                   const parts = cleaned.split('.');
-                  if (parts[1] && parts[1].length > 2) return;
+                  if (parts[1] && parts[1].length > activeDecimals) return;
                   setFloatInput(cleaned);
                   setError(null);
                 }}
@@ -174,7 +179,7 @@ export function OpeningFloatModal({
                     key={amount}
                     type="button"
                     onClick={() => {
-                      setFloatInput(amount.toFixed(2));
+                      setFloatInput(amount.toFixed(activeDecimals));
                       setError(null);
                     }}
                     className={`h-9 rounded-md font-mono text-[12px] font-bold tabular-nums cursor-pointer ${

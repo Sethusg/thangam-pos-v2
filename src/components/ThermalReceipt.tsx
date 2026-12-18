@@ -277,10 +277,6 @@ export function ThermalReceipt({
             <span>Subtotal</span>
             <span className="tabular-nums">{formatCurrency(totals.subtotal)}</span>
           </div>
-          <div className="flex justify-between font-semibold text-[#1e1510]">
-            <span>Tax({formatTaxPercent(totals.taxRatePercent)})</span>
-            <span className="tabular-nums">{formatCurrency(totals.tax)}</span>
-          </div>
           {totals.discountPercent > 0 && (
             <div className="flex justify-between font-semibold text-[#7b3122]">
               <span>Discount({formatPercent(totals.discountPercent)})</span>
@@ -289,6 +285,20 @@ export function ThermalReceipt({
               </span>
             </div>
           )}
+          {(totals.serviceChargeAmount ?? 0) > 0 && (
+            <div className="flex justify-between font-semibold text-[#1e1510]">
+              <span>
+                Service Charge({formatPercent(totals.serviceChargePercent ?? 0)})
+              </span>
+              <span className="tabular-nums">
+                {formatCurrency(totals.serviceChargeAmount ?? 0)}
+              </span>
+            </div>
+          )}
+          <div className="flex justify-between font-semibold text-[#1e1510]">
+            <span>Tax({formatTaxPercent(totals.taxRatePercent)})</span>
+            <span className="tabular-nums">{formatCurrency(totals.tax)}</span>
+          </div>
           <div className="flex justify-between font-bold text-[#140e0b] text-[12px]">
             <span>Total</span>
             <span className="tabular-nums">{formatCurrency(totals.total)}</span>

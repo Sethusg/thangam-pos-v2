@@ -13,8 +13,10 @@ import {
 import {
   ADD_INS,
   CATEGORIES,
+  DEFAULT_ACTIVE_CURRENCY,
   DEFAULT_BRAND_SETTINGS,
   DEFAULT_CURRENCIES,
+  DEFAULT_CURRENCY_ID,
   DEFAULT_REGISTER_NUMBER,
   DEFAULT_TAX_PERCENT,
   INITIAL_CUSTOMERS,
@@ -27,6 +29,12 @@ import {
   roundCurrency,
   setActiveCurrencyConfig,
 } from './data/menuData';
+import {
+  addMoney,
+  clampPrecision,
+  multiplyMoney,
+  subtractMoney,
+} from './domain/finance';
 import {
   ActiveShift,
   AddInOption,
@@ -356,7 +364,12 @@ function loadActiveCurrencyId(currencies: CurrencyConfig[]): string {
   } catch {
     // Ignore storage read issues
   }
-  return currencies.find((c) => c.isActive)?.id ?? currencies[0]?.id ?? 'usd';
+  return (
+    currencies.find((c) => c.id === DEFAULT_CURRENCY_ID && c.isActive)?.id ??
+    currencies.find((c) => c.isActive)?.id ??
+    currencies[0]?.id ??
+    DEFAULT_CURRENCY_ID
+  );
 }
 
 function loadSavedCustomers(): CustomerProfile[] {
@@ -446,9 +459,10 @@ export default function App() {
   const activeCurrency = useMemo<CurrencyConfig>(() => {
     return (
       currencies.find((c) => c.id === activeCurrencyId && c.isActive) ??
+      currencies.find((c) => c.id === DEFAULT_CURRENCY_ID && c.isActive) ??
       currencies.find((c) => c.isActive) ??
       currencies[0] ??
-      DEFAULT_CURRENCIES[0]
+      DEFAULT_ACTIVE_CURRENCY
     );
   }, [currencies, activeCurrencyId]);
   setActiveCurrencyConfig(activeCurrency);
@@ -612,6 +626,8 @@ export default function App() {
 
   const effectiveTaxPercent = currentOrder.taxRatePercent ?? taxPercent;
   const effectiveDiscountPercent = currentOrder.discountPercent ?? 0;
+  const effectiveServiceChargePercent = currentOrder.serviceChargePercent ?? 0;
+  const activePrecision = clampPrecision(activeCurrency.decimals);
 
   const totals = useMemo(
     () =>
@@ -619,13 +635,17 @@ export default function App() {
         currentOrder.items,
         currentOrder.paidInput,
         effectiveTaxPercent,
-        effectiveDiscountPercent
+        effectiveDiscountPercent,
+        effectiveServiceChargePercent,
+        activePrecision
       ),
     [
       currentOrder.items,
       currentOrder.paidInput,
       effectiveTaxPercent,
       effectiveDiscountPercent,
+      effectiveServiceChargePercent,
+      activePrecision,
     ]
   );
 
@@ -875,7 +895,9 @@ export default function App() {
           order.items,
           order.paidInput,
           order.taxRatePercent ?? taxPercent,
-          order.discountPercent ?? 0
+          order.discountPercent ?? 0,
+          order.serviceChargePercent ?? 0,
+          activePrecision
         );
         // One-tap exact tender for non-cash tenders (Visa/Master, Nets, QR, Cheque, Gift Card, Kiosk)
         const shouldAutoFill =
@@ -886,12 +908,12 @@ export default function App() {
           ...order,
           paymentType,
           paidInput: shouldAutoFill
-            ? currentTotals.total.toFixed(2)
+            ? currentTotals.total.toFixed(activePrecision)
             : order.paidInput,
         };
       });
     },
-    [taxPercent, updateCurrentOrder]
+    [activePrecision, taxPercent, updateCurrentOrder]
   );
 
   const handleChangeTaxPercent = useCallback(
@@ -938,7 +960,9 @@ export default function App() {
           return { ...order, paidInput: order.paidInput.slice(0, -1) };
         }
         if (key === '.') {
-          if (order.paidInput.includes('.')) return order;
+          if (activePrecision === 0 || order.paidInput.includes('.')) {
+            return order;
+          }
           return {
             ...order,
             paidInput: order.paidInput === '' ? '0.' : `${order.paidInput}.`,
@@ -947,21 +971,23 @@ export default function App() {
         // Digit 0-9
         const next = order.paidInput === '0' ? key : `${order.paidInput}${key}`;
         const decimalParts = next.split('.');
-        if (decimalParts[1] && decimalParts[1].length > 2) return order;
+        if (decimalParts[1] && decimalParts[1].length > activePrecision) {
+          return order;
+        }
         if (decimalParts[0].length > 6) return order;
         return { ...order, paidInput: next };
       });
     },
-    [updateCurrentOrder]
+    [activePrecision, updateCurrentOrder]
   );
 
   const handleFillExactAmount = useCallback(() => {
     if (totals.total <= 0) return;
     updateCurrentOrder((order) => ({
       ...order,
-      paidInput: totals.total.toFixed(2),
+      paidInput: totals.total.toFixed(activePrecision),
     }));
-  }, [totals.total, updateCurrentOrder]);
+  }, [activePrecision, totals.total, updateCurrentOrder]);
 
   // Support physical keyboard numeric input for fast cashier workflow
   useEffect(() => {
@@ -1083,17 +1109,27 @@ export default function App() {
       const employeeId = activeShift?.employeeId ?? 'UNKNOWN';
       const role = activeShift?.role ?? 'staff';
       const durationMs = Math.max(0, params.checkOutAt - checkInAt);
-      const cashVariance = roundCurrency(
-        params.cashCounted - params.cashExpected
+      const cashVariance = subtractMoney(
+        params.cashCounted,
+        params.cashExpected,
+        activePrecision
       );
       const varianceStatus: 'balanced' | 'extra' | 'short' =
         cashVariance > 0 ? 'extra' : cashVariance < 0 ? 'short' : 'balanced';
 
-      const netCashCollected = roundCurrency(
-        params.cashCounted - params.openingFloat
+      const netCashCollected = subtractMoney(
+        params.cashCounted,
+        params.openingFloat,
+        activePrecision
       );
-      const totalCollected = roundCurrency(
-        netCashCollected + params.metrics.cardTotal + params.metrics.onlineTotal
+      const totalCollected = addMoney(
+        netCashCollected,
+        addMoney(
+          params.metrics.cardTotal,
+          params.metrics.onlineTotal,
+          activePrecision
+        ),
+        activePrecision
       );
 
       const report: EodReport = {
@@ -1155,7 +1191,7 @@ export default function App() {
       );
       return report;
     },
-    [activeShift, currentOrder.registerNumber, showNotice]
+    [activePrecision, activeShift, currentOrder.registerNumber, showNotice]
   );
 
   // --- Category Menu CRUD Handlers ---
@@ -1201,13 +1237,16 @@ export default function App() {
         prev.map((item) => {
           if (item.category !== id) return item;
           if (draft.hasSizes && !item.sizePrices) {
-            const med = roundCurrency(item.basePrice);
+            const med = roundCurrency(item.basePrice, activePrecision);
             return {
               ...item,
               sizePrices: {
-                Small: roundCurrency(Math.max(0.5, med * 0.85)),
+                Small: roundCurrency(
+                  Math.max(0.5, multiplyMoney(med, 0.85, activePrecision)),
+                  activePrecision
+                ),
                 Medium: med,
-                Large: roundCurrency(med * 1.15),
+                Large: multiplyMoney(med, 1.15, activePrecision),
               },
               defaultSize: 'Medium',
             };
@@ -1216,7 +1255,10 @@ export default function App() {
             const { sizePrices: _removed, defaultSize: _def, ...rest } = item;
             return {
               ...rest,
-              basePrice: roundCurrency(item.sizePrices.Medium ?? item.basePrice),
+              basePrice: roundCurrency(
+                item.sizePrices.Medium ?? item.basePrice,
+                activePrecision
+              ),
             };
           }
           return item;
@@ -1476,7 +1518,7 @@ export default function App() {
 
   const handleResetDefaultCurrencies = useCallback(() => {
     setCurrencies(DEFAULT_CURRENCIES);
-    setActiveCurrencyId(DEFAULT_CURRENCIES[0].id);
+    setActiveCurrencyId(DEFAULT_ACTIVE_CURRENCY.id);
     showNotice('Restored default currencies');
   }, [showNotice]);
 
@@ -1487,7 +1529,9 @@ export default function App() {
         orderToRecord.items,
         orderToRecord.paidInput,
         orderToRecord.taxRatePercent ?? taxPercent,
-        orderToRecord.discountPercent ?? 0
+        orderToRecord.discountPercent ?? 0,
+        orderToRecord.serviceChargePercent ?? 0,
+        activePrecision
       );
       const summaryNames = orderToRecord.items.map((item) => item.name);
       const summary =
@@ -1516,7 +1560,7 @@ export default function App() {
         })
       );
     },
-    [taxPercent]
+    [activePrecision, taxPercent]
   );
 
   const handleSelectCustomer = useCallback(

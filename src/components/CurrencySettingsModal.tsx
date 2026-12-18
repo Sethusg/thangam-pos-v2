@@ -11,7 +11,11 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
-import { formatCurrencyWithConfig } from '../data/menuData';
+import {
+  DEFAULT_ACTIVE_CURRENCY,
+  formatCurrencyWithConfig,
+  getActiveCurrencySymbol,
+} from '../data/menuData';
 import { CurrencyConfig, CurrencySymbolPosition } from '../types/pos';
 
 export interface CurrencyDraft {
@@ -176,14 +180,15 @@ export function CurrencySettingsModal({
     }
   };
 
+  const fallbackSymbol = getActiveCurrencySymbol();
   const previewSample = formatCurrencyWithConfig(1245.5, {
-    symbol: draft.symbol.trim() || '$',
+    symbol: draft.symbol.trim() || fallbackSymbol,
     decimals: draft.decimals,
     symbolPosition: draft.symbolPosition,
   });
 
   const previewNegative = formatCurrencyWithConfig(-29.3, {
-    symbol: draft.symbol.trim() || '$',
+    symbol: draft.symbol.trim() || fallbackSymbol,
     decimals: draft.decimals,
     symbolPosition: draft.symbolPosition,
   });
@@ -220,7 +225,7 @@ export function CurrencySettingsModal({
                 <strong className="font-mono text-[#3c2314]">
                   {currentCurrency
                     ? `${currentCurrency.symbol} ${currentCurrency.code}`
-                    : '$ USD'}
+                    : `${DEFAULT_ACTIVE_CURRENCY.symbol} ${DEFAULT_ACTIVE_CURRENCY.code}`}
                 </strong>
               </p>
             </div>

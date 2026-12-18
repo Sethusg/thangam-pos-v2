@@ -285,7 +285,8 @@ export function SalesSummaryModal({
           order.items,
           order.paidInput,
           order.taxRatePercent ?? defaultTaxPercent,
-          order.discountPercent ?? 0
+          order.discountPercent ?? 0,
+          order.serviceChargePercent ?? 0
         );
         const timestampMs = parseOrderTimestampMs(order);
         const userId = order.employeeId?.trim() || 'UNASSIGNED';
