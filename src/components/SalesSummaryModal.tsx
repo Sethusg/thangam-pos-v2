@@ -35,6 +35,7 @@ import {
   PaymentType,
   StaffRole,
 } from '../types/pos';
+import { hasPermission, normalizeRbacRole } from '../domain/auth';
 import { formatStaffRole } from './EmployeeShiftControl';
 
 export type ReportPeriod = 'today' | 'weekly' | 'monthly' | 'custom';
@@ -47,7 +48,7 @@ interface SalesSummaryModalProps {
   brand?: BrandSettings;
   activeShift: ActiveShift | null;
   eodReports: EodReport[];
-  onQuickManagerLogin: (employeeId: string, role: 'manager' | 'admin') => void;
+  onQuickManagerLogin: (employeeId: string, pin: string) => boolean;
   onRefresh: () => void;
   onSelectOrder: (orderNumber: number) => void;
   onClose: () => void;
@@ -175,13 +176,14 @@ export function SalesSummaryModal({
   );
   const [selectedUserId, setSelectedUserId] = useState<string>('ALL');
 
-  // Inline Manager / Admin gate login state
-  const [gateRole, setGateRole] = useState<'manager' | 'admin'>('manager');
-  const [gateId, setGateId] = useState<string>('MGR-01');
+  // Inline authenticated Manager / Super Admin gate login state (PIN required, no self-assigned role)
+  const [gateId, setGateId] = useState<string>('');
+  const [gatePin, setGatePin] = useState<string>('');
+  const [gateError, setGateError] = useState<string | null>(null);
 
   const isAuthorized =
     activeShift !== null &&
-    (activeShift.role === 'manager' || activeShift.role === 'admin');
+    hasPermission(normalizeRbacRole(activeShift.role), 'reports:sales_summary');
 
   // Close on Escape key
   useEffect(() => {
@@ -554,9 +556,19 @@ export function SalesSummaryModal({
 
   const handleGateLoginSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    const cleaned = gateId.trim().toUpperCase();
-    if (!cleaned) return;
-    onQuickManagerLogin(cleaned, gateRole);
+    const cleanedId = gateId.trim().toUpperCase();
+    const cleanedPin = gatePin.trim();
+    if (!cleanedId || !cleanedPin) {
+      setGateError('Enter a valid Manager or Super Admin ID and PIN.');
+      return;
+    }
+    const ok = onQuickManagerLogin(cleanedId, cleanedPin);
+    if (!ok) {
+      setGateError('Authentication failed or account lacks Sales Summary access.');
+      return;
+    }
+    setGatePin('');
+    setGateError(null);
   };
 
   const handlePrintReport = () => {
@@ -669,68 +681,58 @@ export function SalesSummaryModal({
                 className="space-y-3 pt-2 border-t border-[#e3d3c0]"
               >
                 <div>
-                  <span className="block text-[11.5px] font-semibold text-[#5a3b26] mb-1.5">
-                    Select Authorized Role
-                  </span>
-                  <div className="grid grid-cols-2 gap-2">
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setGateRole('manager');
-                        if (!gateId.trim() || gateId === 'ADM-01') {
-                          setGateId('MGR-01');
-                        }
-                      }}
-                      className={`h-9 rounded-lg text-[12.5px] font-bold flex items-center justify-center gap-1.5 cursor-pointer ${
-                        gateRole === 'manager'
-                          ? 'pos-tile-active text-[#3a2113]'
-                          : 'pos-tile text-[#5c3a25]'
-                      }`}
-                    >
-                      <ShieldCheck className="w-4 h-4" />
-                      <span>Manager</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setGateRole('admin');
-                        if (!gateId.trim() || gateId === 'MGR-01') {
-                          setGateId('ADM-01');
-                        }
-                      }}
-                      className={`h-9 rounded-lg text-[12.5px] font-bold flex items-center justify-center gap-1.5 cursor-pointer ${
-                        gateRole === 'admin'
-                          ? 'pos-tile-active text-[#3a2113]'
-                          : 'pos-tile text-[#5c3a25]'
-                      }`}
-                    >
-                      <ShieldCheck className="w-4 h-4" />
-                      <span>Super Admin</span>
-                    </button>
-                  </div>
-                </div>
-
-                <div>
                   <label
                     htmlFor="report-gate-id"
                     className="block text-[11.5px] font-semibold text-[#5a3b26] mb-1"
                   >
-                    {gateRole === 'admin' ? 'Super Admin ID' : 'Manager ID'}
+                    Manager or Super Admin ID
                   </label>
                   <input
                     id="report-gate-id"
                     type="text"
                     value={gateId}
-                    onChange={(e) => setGateId(e.target.value)}
-                    placeholder={gateRole === 'admin' ? 'ADM-01' : 'MGR-01'}
+                    onChange={(e) => {
+                      setGateId(e.target.value);
+                      setGateError(null);
+                    }}
+                    placeholder="MGR-01 / ADM-01"
                     className="w-full h-10 px-3 rounded-lg border border-[#c2a78b] bg-white font-mono text-[13.5px] font-semibold text-[#2b180e] uppercase focus:outline-none focus:border-[#6f4427]"
                     autoFocus
                   />
+                </div>
+
+                <div>
+                  <label
+                    htmlFor="report-gate-pin"
+                    className="block text-[11.5px] font-semibold text-[#5a3b26] mb-1"
+                  >
+                    PIN
+                  </label>
+                  <input
+                    id="report-gate-pin"
+                    type="password"
+                    inputMode="numeric"
+                    value={gatePin}
+                    onChange={(e) => {
+                      setGatePin(e.target.value);
+                      setGateError(null);
+                    }}
+                    placeholder="Enter PIN"
+                    className="w-full h-10 px-3 rounded-lg border border-[#c2a78b] bg-white font-mono text-[13.5px] text-[#2b180e] focus:outline-none focus:border-[#6f4427]"
+                  />
                   <p className="mt-1 text-[11px] text-[#7c5b43]">
-                    No opening cash float required for Manager or Super Admin
-                    login.
+                    Role is verified from your authenticated account record.
                   </p>
                 </div>
+
+                {gateError && (
+                  <p
+                    role="alert"
+                    className="text-[12px] font-medium text-[#8a241b] bg-[#fceae6] border border-[#d8a298] rounded-md px-3 py-2"
+                  >
+                    {gateError}
+                  </p>
+                )}
 
                 <div className="flex items-center justify-end gap-2 pt-1">
                   <button
@@ -745,10 +747,7 @@ export function SalesSummaryModal({
                     className="h-9 px-4 rounded-lg bg-[#4a2b1a] hover:bg-[#3a2113] text-[#fdf6ee] text-[12.5px] font-bold flex items-center gap-1.5 cursor-pointer"
                   >
                     <UserCheck className="w-4 h-4" />
-                    <span>
-                      Sign In as{' '}
-                      {gateRole === 'admin' ? 'Super Admin' : 'Manager'}
-                    </span>
+                    <span>Authenticate &amp; Open Report</span>
                   </button>
                 </div>
               </form>

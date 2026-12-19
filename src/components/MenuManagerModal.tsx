@@ -47,6 +47,7 @@ interface MenuManagerModalProps {
   categories: CategoryConfig[];
   menuItems: MenuItem[];
   initialCategoryId: CategoryId;
+  canResetDefaults?: boolean;
   onAddCategory: (draft: CategoryDraft) => void;
   onUpdateCategory: (id: CategoryId, draft: CategoryDraft) => void;
   onDeleteCategory: (id: CategoryId) => void;
@@ -115,6 +116,7 @@ export function MenuManagerModal({
   categories,
   menuItems,
   initialCategoryId,
+  canResetDefaults = false,
   onAddCategory,
   onUpdateCategory,
   onDeleteCategory,
@@ -1205,7 +1207,7 @@ export function MenuManagerModal({
                   Cancel
                 </button>
               </div>
-            ) : (
+            ) : canResetDefaults ? (
               <button
                 type="button"
                 onClick={() => setConfirmReset(true)}
@@ -1214,6 +1216,10 @@ export function MenuManagerModal({
                 <RotateCcw className="w-3.5 h-3.5" />
                 <span>Restore Default Menu</span>
               </button>
+            ) : (
+              <span className="text-[11px] text-[#7c5d46]">
+                Full catalog reset requires Super Admin authorization.
+              </span>
             )}
           </div>
 

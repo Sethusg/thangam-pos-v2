@@ -11,6 +11,7 @@ import { clampPrecision } from '../domain/finance';
 
 interface OpeningFloatModalProps {
   employeeId: string;
+  roleLabel?: string;
   registerNumber: string;
   branchId?: string;
   onConfirm: (openingFloat: number) => void;
@@ -21,6 +22,7 @@ const PRESET_FLOATS = [100, 200, 500, 1000, 2000, 5000];
 
 export function OpeningFloatModal({
   employeeId,
+  roleLabel = 'Cashier',
   registerNumber,
   branchId = 'south-east-store',
   onConfirm,
@@ -121,7 +123,7 @@ export function OpeningFloatModal({
                 {employeeId}
               </div>
               <div className="text-[11px] font-semibold text-[#6b4228]">
-                Role: Staff (Normal User)
+                Role: {roleLabel}
               </div>
             </div>
 

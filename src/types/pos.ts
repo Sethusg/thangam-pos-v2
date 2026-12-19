@@ -193,7 +193,14 @@ export interface OrderTotals {
   taxMode?: 'exclusive' | 'inclusive';
 }
 
-export type StaffRole = 'staff' | 'manager' | 'admin';
+export type RbacRole =
+  | 'cashier'
+  | 'senior_cashier'
+  | 'supervisor'
+  | 'manager'
+  | 'super_admin';
+
+export type StaffRole = RbacRole | 'staff' | 'admin';
 
 export type ShiftStatus = 'open' | 'closed';
 

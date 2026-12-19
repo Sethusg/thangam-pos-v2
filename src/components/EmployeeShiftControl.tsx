@@ -3,56 +3,37 @@ import {
   Banknote,
   ClipboardCheck,
   Clock,
+  KeyRound,
   LogIn,
   LogOut,
   ShieldCheck,
   User,
 } from 'lucide-react';
 import { formatCurrency } from '../data/menuData';
+import { formatRoleLabel, normalizeRbacRole } from '../domain/auth';
 import { ActiveShift, CompletedShift, StaffRole } from '../types/pos';
 
 const LAST_EMPLOYEE_ID_KEY = 'fredders_coffee_pos_last_employee_id_v1';
-const LAST_ROLE_KEY = 'thangam_coffee_pos_last_role_v1';
-
-const DEFAULT_ID_BY_ROLE: Record<StaffRole, string> = {
-  staff: 'EMP-104',
-  manager: 'MGR-01',
-  admin: 'ADM-01',
-};
 
 export function formatStaffRole(role?: StaffRole): string {
-  if (role === 'admin') return 'Super Admin';
-  if (role === 'manager') return 'Manager';
-  return 'Staff';
+  return formatRoleLabel(role);
 }
 
 interface EmployeeShiftControlProps {
   activeShift: ActiveShift | null;
   shiftLog: CompletedShift[];
   eodCount: number;
-  onRequestClockIn: (employeeId: string, role: StaffRole) => void;
+  onRequestClockIn: (employeeId: string, pin: string) => boolean | void;
   onCheckoutToEod: () => void;
   onOpenEod: () => void;
   onNotify: (message: string) => void;
 }
 
-function loadLastRole(): StaffRole {
+function loadLastEmployeeId(): string {
   try {
-    const raw = localStorage.getItem(LAST_ROLE_KEY);
-    if (raw === 'staff' || raw === 'manager' || raw === 'admin') {
-      return raw;
-    }
+    return localStorage.getItem(LAST_EMPLOYEE_ID_KEY) || 'EMP-104';
   } catch {
-    // Fallback
-  }
-  return 'staff';
-}
-
-function loadLastEmployeeId(role: StaffRole): string {
-  try {
-    return localStorage.getItem(LAST_EMPLOYEE_ID_KEY) || DEFAULT_ID_BY_ROLE[role];
-  } catch {
-    return DEFAULT_ID_BY_ROLE[role];
+    return 'EMP-104';
   }
 }
 
@@ -82,17 +63,16 @@ export function EmployeeShiftControl({
   onOpenEod,
   onNotify,
 }: EmployeeShiftControlProps) {
-  const [selectedRole, setSelectedRole] = useState<StaffRole>(() =>
-    loadLastRole()
-  );
   const [employeeIdInput, setEmployeeIdInput] = useState<string>(() =>
-    loadLastEmployeeId(loadLastRole())
+    loadLastEmployeeId()
   );
+  const [pinInput, setPinInput] = useState<string>('');
   const [now, setNow] = useState<number>(() => Date.now());
   const [showLogPopover, setShowLogPopover] = useState(false);
 
   const containerRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
+  const pinRef = useRef<HTMLInputElement>(null);
 
   // Tick every second while clocked in
   useEffect(() => {
@@ -119,41 +99,32 @@ export function EmployeeShiftControl({
     return () => document.removeEventListener('mousedown', handleOutsideClick);
   }, [showLogPopover]);
 
-  const handleRoleChange = (nextRole: StaffRole) => {
-    const trimmed = employeeIdInput.trim().toUpperCase();
-    const isDefaultId =
-      trimmed === '' ||
-      Object.values(DEFAULT_ID_BY_ROLE).includes(trimmed);
-
-    setSelectedRole(nextRole);
-    if (isDefaultId) {
-      setEmployeeIdInput(DEFAULT_ID_BY_ROLE[nextRole]);
-    }
-    try {
-      localStorage.setItem(LAST_ROLE_KEY, nextRole);
-    } catch {
-      // Ignore storage errors
-    }
-  };
-
   const handleClockInSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     const trimmedId = employeeIdInput.trim().toUpperCase();
+    const trimmedPin = pinInput.trim();
     if (!trimmedId) {
-      onNotify('Enter a User ID to check in.');
+      onNotify('Enter an Employee ID to sign in.');
       inputRef.current?.focus();
+      return;
+    }
+    if (!trimmedPin) {
+      onNotify('Enter your PIN to sign in.');
+      pinRef.current?.focus();
       return;
     }
 
     try {
       localStorage.setItem(LAST_EMPLOYEE_ID_KEY, trimmedId);
-      localStorage.setItem(LAST_ROLE_KEY, selectedRole);
     } catch {
       // Ignore storage errors
     }
 
     setEmployeeIdInput(trimmedId);
-    onRequestClockIn(trimmedId, selectedRole);
+    const ok = onRequestClockIn(trimmedId, trimmedPin);
+    if (ok !== false) {
+      setPinInput('');
+    }
   };
 
   const handleCheckoutClick = () => {
@@ -162,8 +133,9 @@ export function EmployeeShiftControl({
   };
 
   const elapsedMs = activeShift ? Math.max(0, now - activeShift.clockInAt) : 0;
-  const isPrivilegedSelected =
-    selectedRole === 'admin' || selectedRole === 'manager';
+  const activeRbacRole = activeShift ? normalizeRbacRole(activeShift.role) : null;
+  const isCashierTierActive =
+    activeRbacRole === 'cashier' || activeRbacRole === 'senior_cashier';
 
   return (
     <div ref={containerRef} className="relative flex items-center shrink-0">
@@ -172,10 +144,10 @@ export function EmployeeShiftControl({
           <button
             type="button"
             onClick={() => setShowLogPopover((prev) => !prev)}
-            title="View active shift details, role, opening float, and recent shifts"
+            title="View verified shift details, role, opening float, and recent shifts"
             className="pos-panel h-9 px-2.5 rounded-lg flex items-center gap-1.5 text-[12px] text-[#3d2415] hover:bg-[#efe3d4] transition-colors cursor-pointer whitespace-nowrap shrink-0"
           >
-            {activeShift.role === 'staff' ? (
+            {isCashierTierActive ? (
               <Clock
                 className="w-3.5 h-3.5 text-[#6b4228] shrink-0"
                 strokeWidth={2.2}
@@ -206,7 +178,7 @@ export function EmployeeShiftControl({
           <button
             type="button"
             onClick={onOpenEod}
-            title="Run End-of-Day check-out for logged-in user"
+            title="Run End-of-Day check-out for active shift"
             className="pos-tile h-9 px-2.5 rounded-lg flex items-center gap-1.5 text-[12px] font-bold text-[#442818] cursor-pointer whitespace-nowrap shrink-0"
           >
             <ClipboardCheck
@@ -231,51 +203,44 @@ export function EmployeeShiftControl({
           onSubmit={handleClockInSubmit}
           className="flex items-center gap-1.5 flex-wrap"
         >
-          {/* Role Selector: Staff (float required) | Manager | Admin (no float required) */}
-          <div className="h-9 px-2 rounded-lg border border-[#bca38a] bg-[#f4eadc] flex items-center gap-1 focus-within:border-[#7c4d2f] transition-colors">
-            {isPrivilegedSelected ? (
-              <ShieldCheck className="w-3.5 h-3.5 text-[#2d5a3b] shrink-0" />
-            ) : (
-              <User className="w-3.5 h-3.5 text-[#7a583f] shrink-0" />
-            )}
-            <select
-              aria-label="User role"
-              value={selectedRole}
-              onChange={(e) => handleRoleChange(e.target.value as StaffRole)}
-              className="text-[12px] font-bold text-[#3d2415] bg-transparent focus:outline-none cursor-pointer pr-0.5"
-            >
-              <option value="staff">Staff</option>
-              <option value="manager">Manager</option>
-              <option value="admin">Super Admin</option>
-            </select>
-          </div>
-
-          <div className="h-9 px-2 rounded-lg border border-[#bca38a] bg-[#fbf7f1] flex items-center focus-within:border-[#7c4d2f] focus-within:bg-white transition-colors">
+          {/* Authenticated Sign-In: Role is resolved server-style from verified Employee ID + PIN */}
+          <div className="h-9 px-2 rounded-lg border border-[#bca38a] bg-[#fbf7f1] flex items-center gap-1.5 focus-within:border-[#7c4d2f] focus-within:bg-white transition-colors">
+            <User className="w-3.5 h-3.5 text-[#7a583f] shrink-0" />
             <input
               ref={inputRef}
               type="text"
               value={employeeIdInput}
               onChange={(e) => setEmployeeIdInput(e.target.value.slice(0, 14))}
-              placeholder={DEFAULT_ID_BY_ROLE[selectedRole]}
-              aria-label="User ID"
+              placeholder="EMP-104"
+              aria-label="Employee ID"
               className="w-[74px] text-[12px] font-mono font-medium uppercase text-[#2b180e] placeholder:normal-case placeholder:text-[#9c826c] bg-transparent focus:outline-none"
+            />
+          </div>
+
+          <div className="h-9 px-2 rounded-lg border border-[#bca38a] bg-[#fbf7f1] flex items-center gap-1 focus-within:border-[#7c4d2f] focus-within:bg-white transition-colors">
+            <KeyRound className="w-3.5 h-3.5 text-[#7a583f] shrink-0" />
+            <input
+              ref={pinRef}
+              type="password"
+              inputMode="numeric"
+              value={pinInput}
+              onChange={(e) => setPinInput(e.target.value.slice(0, 12))}
+              placeholder="PIN"
+              aria-label="Employee PIN"
+              className="w-[54px] text-[12px] font-mono text-[#2b180e] placeholder:text-[#9c826c] bg-transparent focus:outline-none"
             />
           </div>
 
           <button
             type="submit"
-            title={
-              selectedRole === 'staff'
-                ? 'Normal staff check-in (opening float required)'
-                : `${formatStaffRole(selectedRole)} login (no opening float needed)`
-            }
+            title="Authenticate with Employee ID and PIN"
             className="pos-tile h-9 px-2.5 rounded-lg flex items-center gap-1 text-[12px] font-bold text-[#442818] cursor-pointer whitespace-nowrap shrink-0"
           >
             <LogIn
               className="w-3.5 h-3.5 text-[#5c3620] shrink-0"
               strokeWidth={2.3}
             />
-            <span>{isPrivilegedSelected ? 'Login' : 'Check In'}</span>
+            <span>Sign In</span>
           </button>
 
           <button

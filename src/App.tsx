@@ -7,6 +7,7 @@ import {
   Pencil,
   Plus,
   Receipt,
+  ShieldCheck,
   Sliders,
   SlidersHorizontal,
 } from 'lucide-react';
@@ -53,6 +54,22 @@ import {
   startShiftRecord,
   validateShiftTransactionAccess,
 } from './domain/eod';
+import {
+  AuthSession,
+  EmployeeRecord,
+  Permission,
+  RbacRole,
+  SecurityAuditAction,
+  SecurityAuditEntry,
+  authenticateEmployee,
+  authorizeOperation,
+  createDefaultEmployees,
+  createSecurityAuditEntry,
+  hasPermission,
+  manageEmployeeAccount,
+  roleRequiresOpeningFloat,
+  verifyAuthSession,
+} from './domain/auth';
 import {
   ActiveShift,
   AddInOption,
@@ -107,6 +124,8 @@ import {
   CurrencySettingsModal,
 } from './components/CurrencySettingsModal';
 import { OpeningFloatModal } from './components/OpeningFloatModal';
+import { AuthorizationOverrideModal } from './components/AuthorizationOverrideModal';
+import { StaffSecurityModal } from './components/StaffSecurityModal';
 import { playPrintReceiptSound } from './utils/posSound';
 
 const STORAGE_KEY = 'fredders_coffee_pos_orders_v1';
@@ -121,6 +140,9 @@ const CUSTOMERS_STORAGE_KEY = 'thangam_coffee_pos_customers_v1';
 const CURRENCIES_STORAGE_KEY = 'thangam_coffee_pos_currencies_v1';
 const ACTIVE_CURRENCY_STORAGE_KEY = 'thangam_coffee_pos_active_currency_v1';
 const ORDER_AUDIT_STORAGE_KEY = 'thangam_pos_v2_order_audit_v1';
+const EMPLOYEES_STORAGE_KEY = 'thangam_pos_v2_employees_v1';
+const AUTH_SESSION_STORAGE_KEY = 'thangam_pos_v2_auth_session_v1';
+const SECURITY_AUDIT_STORAGE_KEY = 'thangam_pos_v2_security_audit_v1';
 const MODIFIERS: ModifierType[] = ['No', 'Add', 'Lite', 'Extra'];
 const SIZES: ProductSize[] = ['Small', 'Medium', 'Large'];
 type MobilePosTab = 'menu' | 'customize' | 'receipt' | 'checkout';
@@ -450,6 +472,50 @@ function loadSavedCustomers(): CustomerProfile[] {
   return INITIAL_CUSTOMERS;
 }
 
+function loadSavedEmployees(): EmployeeRecord[] {
+  try {
+    const raw = localStorage.getItem(EMPLOYEES_STORAGE_KEY);
+    if (!raw) return createDefaultEmployees();
+    const parsed = JSON.parse(raw);
+    if (Array.isArray(parsed) && parsed.length > 0) {
+      return parsed as EmployeeRecord[];
+    }
+  } catch {
+    // Fallback to seeded directory
+  }
+  return createDefaultEmployees();
+}
+
+function loadRawAuthSession(): AuthSession | null {
+  try {
+    const raw = localStorage.getItem(AUTH_SESSION_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<AuthSession>;
+    if (
+      parsed &&
+      typeof parsed.sessionId === 'string' &&
+      typeof parsed.employeeId === 'string' &&
+      typeof parsed.integrityHash === 'string'
+    ) {
+      return parsed as AuthSession;
+    }
+  } catch {
+    // Ignore storage read errors
+  }
+  return null;
+}
+
+function loadSecurityAuditLog(): SecurityAuditEntry[] {
+  try {
+    const raw = localStorage.getItem(SECURITY_AUDIT_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? (parsed as SecurityAuditEntry[]) : [];
+  } catch {
+    return [];
+  }
+}
+
 function loadOrderAuditLog(): OrderAuditEntry[] {
   try {
     const raw = localStorage.getItem(ORDER_AUDIT_STORAGE_KEY);
@@ -473,8 +539,28 @@ export default function App() {
     loadSavedMenuItems()
   );
   const [orders, setOrders] = useState<Order[]>(() => loadSavedOrders());
+  const [employees, setEmployees] = useState<EmployeeRecord[]>(() =>
+    loadSavedEmployees()
+  );
+  const [rawInitialShift] = useState<ActiveShift | null>(() => loadActiveShift());
+  const [initialAuthSession] = useState<AuthSession | null>(() =>
+    loadRawAuthSession()
+  );
+  const initialVerification = useMemo(
+    () =>
+      verifyAuthSession({
+        session: initialAuthSession,
+        activeShift: rawInitialShift,
+        employees: loadSavedEmployees(),
+      }),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    []
+  );
   const [activeShift, setActiveShift] = useState<ActiveShift | null>(() =>
-    loadActiveShift()
+    initialVerification.ok ? rawInitialShift : null
+  );
+  const [authSession, setAuthSession] = useState<AuthSession | null>(() =>
+    initialVerification.ok ? initialVerification.session ?? null : null
   );
   const [shiftLog, setShiftLog] = useState<CompletedShift[]>(() =>
     loadShiftLog()
@@ -496,6 +582,28 @@ export default function App() {
   );
   const [orderAuditLog, setOrderAuditLog] = useState<OrderAuditEntry[]>(() =>
     loadOrderAuditLog()
+  );
+  const [securityAuditLog, setSecurityAuditLog] = useState<SecurityAuditEntry[]>(
+    () => {
+      const existing = loadSecurityAuditLog();
+      if (!initialVerification.ok && (rawInitialShift || initialAuthSession)) {
+        const tamperEntry = createSecurityAuditEntry({
+          action: 'session_tampering_detected',
+          outcome: 'blocked',
+          actorEmployeeId:
+            initialAuthSession?.employeeId ?? rawInitialShift?.employeeId,
+          actorRole: initialAuthSession?.role ?? rawInitialShift?.role,
+          branchId: rawInitialShift?.branchId,
+          registerNumber: rawInitialShift?.registerNumber,
+          shiftId: rawInitialShift?.id,
+          details:
+            initialVerification.message ??
+            'Unverified or tampered client role/session stripped on startup.',
+        });
+        return [tamperEntry, ...existing].slice(0, 500);
+      }
+      return existing;
+    }
   );
   const [mobileTab, setMobileTab] = useState<MobilePosTab>('menu');
   const [activeOrderNumber, setActiveOrderNumber] = useState<number>(() => {
@@ -523,9 +631,21 @@ export default function App() {
   const [eodOpenedByCheckout, setEodOpenedByCheckout] = useState(false);
   const [showBrandModal, setShowBrandModal] = useState(false);
   const [showCurrencyModal, setShowCurrencyModal] = useState(false);
-  const [pendingStaffCheckIn, setPendingStaffCheckIn] = useState<string | null>(
-    null
-  );
+  const [showStaffSecurityModal, setShowStaffSecurityModal] = useState(false);
+  const [pendingStaffCheckIn, setPendingStaffCheckIn] = useState<{
+    session: AuthSession;
+    employee: EmployeeRecord;
+  } | null>(null);
+  const [pendingOverride, setPendingOverride] = useState<{
+    actionLabel: string;
+    permission: Permission;
+    discountPercent?: number;
+    onApproved: (authorizer: {
+      employeeId: string;
+      displayName: string;
+      role: RbacRole;
+    }) => void;
+  } | null>(null);
   const [summaryRefreshToken, setSummaryRefreshToken] = useState(0);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
   const [liveTimestamp, setLiveTimestamp] = useState<string>(() =>
@@ -545,20 +665,53 @@ export default function App() {
   }, [currencies, activeCurrencyId]);
   setActiveCurrencyConfig(activeCurrency);
 
-  // Only Manager and Super Admin can see or open Currency, Home & Logo, Manage Menu, and Sales Summary
-  const isManagerOrSuperAdmin =
-    activeShift !== null &&
-    (activeShift.role === 'manager' || activeShift.role === 'admin');
+  // Centralized RBAC session verification: never trust client-supplied role strings alone
+  const verifiedSessionResult = useMemo(
+    () =>
+      verifyAuthSession({
+        session: authSession,
+        activeShift,
+        employees,
+      }),
+    [authSession, activeShift, employees]
+  );
 
-  // Auto-close management modals whenever the user logs out or switches to Staff
+  const verifiedRole: RbacRole | null = verifiedSessionResult.ok
+    ? verifiedSessionResult.role ?? null
+    : null;
+
+  const can = useCallback(
+    (permission: Permission): boolean =>
+      verifiedRole !== null && hasPermission(verifiedRole, permission),
+    [verifiedRole]
+  );
+
+  const canManageCurrency = can('settings:currency');
+  const canManageBrand = can('settings:brand');
+  const canManageMenu = can('menu:manage');
+  const canResetMenuDefaults = can('menu:reset_defaults');
+  const canViewSalesSummary = can('reports:sales_summary');
+  const canManageEmployees = can('employee:manage');
+  const canManageAdmins = can('employee:manage_admins');
+  const canViewSecurityAudit = can('security:audit_view');
+
+  // Auto-close any protected modal whenever verified permission is absent or revoked
   useEffect(() => {
-    if (!isManagerOrSuperAdmin) {
-      setShowCurrencyModal(false);
-      setShowBrandModal(false);
-      setShowMenuManager(false);
-      setShowSalesSummary(false);
+    if (!canManageCurrency) setShowCurrencyModal(false);
+    if (!canManageBrand) setShowBrandModal(false);
+    if (!canManageMenu) setShowMenuManager(false);
+    if (!canViewSalesSummary) setShowSalesSummary(false);
+    if (!canManageEmployees && !canViewSecurityAudit) {
+      setShowStaffSecurityModal(false);
     }
-  }, [isManagerOrSuperAdmin]);
+  }, [
+    canManageBrand,
+    canManageCurrency,
+    canManageEmployees,
+    canManageMenu,
+    canViewSalesSummary,
+    canViewSecurityAudit,
+  ]);
 
   // Real-time 1-second clock sync for active receipts and printing
   useEffect(() => {
@@ -685,14 +838,261 @@ export default function App() {
     }
   }, [orderAuditLog]);
 
+  useEffect(() => {
+    try {
+      localStorage.setItem(EMPLOYEES_STORAGE_KEY, JSON.stringify(employees));
+    } catch {
+      // Ignore quota errors
+    }
+  }, [employees]);
+
+  useEffect(() => {
+    try {
+      if (authSession) {
+        localStorage.setItem(AUTH_SESSION_STORAGE_KEY, JSON.stringify(authSession));
+      } else {
+        localStorage.removeItem(AUTH_SESSION_STORAGE_KEY);
+      }
+    } catch {
+      // Ignore quota errors
+    }
+  }, [authSession]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(
+        SECURITY_AUDIT_STORAGE_KEY,
+        JSON.stringify(securityAuditLog)
+      );
+    } catch {
+      // Ignore quota errors
+    }
+  }, [securityAuditLog]);
+
   const appendOrderAuditEntries = useCallback((entries: OrderAuditEntry[]) => {
     if (entries.length === 0) return;
     setOrderAuditLog((prev) => [...entries, ...prev].slice(0, 500));
   }, []);
 
+  const appendSecurityAudit = useCallback(
+    (entry: Omit<SecurityAuditEntry, 'id' | 'timestamp' | 'timestampMs'>) => {
+      const nowDate = new Date();
+      const created = createSecurityAuditEntry({
+        ...entry,
+        nowMs: nowDate.getTime(),
+        timestamp: formatTimestampWithSeconds(nowDate),
+      });
+      setSecurityAuditLog((prev) => [created, ...prev].slice(0, 500));
+    },
+    []
+  );
+
   const showNotice = useCallback((msg: string) => {
     setToastMessage(msg);
   }, []);
+
+  useEffect(() => {
+    if (!initialVerification.ok && (rawInitialShift || initialAuthSession)) {
+      setToastMessage(
+        'Security alert: unverified or tampered session detected and revoked.'
+      );
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // Runtime tampering monitor: if activeShift & authSession diverge after load, revoke privileges
+  useEffect(() => {
+    if (!verifiedSessionResult.ok && (authSession || activeShift)) {
+      appendSecurityAudit({
+        action: 'session_tampering_detected',
+        outcome: 'blocked',
+        actorEmployeeId: authSession?.employeeId ?? activeShift?.employeeId,
+        actorRole: authSession?.role ?? activeShift?.role,
+        branchId: activeShift?.branchId,
+        registerNumber: activeShift?.registerNumber,
+        shiftId: activeShift?.id,
+        details:
+          verifiedSessionResult.message ??
+          'Runtime session verification failed; session cleared.',
+      });
+      setAuthSession(null);
+      setActiveShift(null);
+      showNotice('Security alert: tampered or expired session revoked.');
+    }
+  }, [
+    activeShift,
+    appendSecurityAudit,
+    authSession,
+    showNotice,
+    verifiedSessionResult,
+  ]);
+
+  const requirePermission = useCallback(
+    (
+      permission: Permission,
+      details: string,
+      options?: {
+        auditAction?: SecurityAuditAction;
+        discountPercent?: number;
+        orderNumber?: number;
+      }
+    ): boolean => {
+      const auth = authorizeOperation({
+        session: authSession,
+        activeShift,
+        employees,
+        permission,
+        discountPercent: options?.discountPercent,
+      });
+
+      if (!auth.ok) {
+        appendSecurityAudit({
+          action:
+            auth.reason === 'tampered_role'
+              ? 'role_escalation_blocked'
+              : 'permission_denied',
+          outcome: 'denied',
+          actorEmployeeId: authSession?.employeeId ?? activeShift?.employeeId,
+          actorRole: authSession?.role ?? activeShift?.role,
+          permission,
+          branchId:
+            activeShift?.branchId ?? normalizeBranchId(brandSettings.storeBranch),
+          registerNumber: activeShift?.registerNumber,
+          shiftId: activeShift?.id,
+          orderNumber: options?.orderNumber,
+          details: auth.message ?? `Denied "${permission}" for ${details}`,
+        });
+        showNotice(auth.message ?? 'Permission denied.');
+        return false;
+      }
+
+      if (options?.auditAction) {
+        appendSecurityAudit({
+          action: options.auditAction,
+          outcome: 'allowed',
+          actorEmployeeId: auth.employee?.id,
+          actorRole: auth.role,
+          permission,
+          branchId:
+            activeShift?.branchId ?? normalizeBranchId(brandSettings.storeBranch),
+          registerNumber: activeShift?.registerNumber,
+          shiftId: activeShift?.id,
+          orderNumber: options?.orderNumber,
+          details,
+        });
+      }
+      return true;
+    },
+    [
+      activeShift,
+      appendSecurityAudit,
+      authSession,
+      brandSettings.storeBranch,
+      employees,
+      showNotice,
+    ]
+  );
+
+  const authorizeWithOptionalOverride = useCallback(
+    (params: {
+      permission: Permission;
+      actionLabel: string;
+      discountPercent?: number;
+      orderNumber?: number;
+      auditAction: SecurityAuditAction;
+      execute: (authorizerId?: string) => void;
+    }): boolean => {
+      const auth = authorizeOperation({
+        session: authSession,
+        activeShift,
+        employees,
+        permission: params.permission,
+        discountPercent: params.discountPercent,
+      });
+
+      if (auth.ok) {
+        appendSecurityAudit({
+          action: params.auditAction,
+          outcome: 'allowed',
+          actorEmployeeId: auth.employee?.id,
+          actorRole: auth.role,
+          permission: params.permission,
+          branchId:
+            activeShift?.branchId ?? normalizeBranchId(brandSettings.storeBranch),
+          registerNumber: activeShift?.registerNumber,
+          shiftId: activeShift?.id,
+          orderNumber: params.orderNumber,
+          details: params.actionLabel,
+        });
+        params.execute();
+        return true;
+      }
+
+      appendSecurityAudit({
+        action:
+          auth.reason === 'tampered_role'
+            ? 'role_escalation_blocked'
+            : 'permission_denied',
+        outcome: 'denied',
+        actorEmployeeId: authSession?.employeeId ?? activeShift?.employeeId,
+        actorRole: authSession?.role ?? activeShift?.role,
+        permission: params.permission,
+        branchId:
+          activeShift?.branchId ?? normalizeBranchId(brandSettings.storeBranch),
+        registerNumber: activeShift?.registerNumber,
+        shiftId: activeShift?.id,
+        orderNumber: params.orderNumber,
+        details: auth.message ?? `Denied: ${params.actionLabel}`,
+      });
+
+      // If unauthenticated or tampered, reject strictly without prompting override
+      if (!authSession || !verifiedSessionResult.ok || auth.reason === 'tampered_role') {
+        showNotice(
+          auth.message ??
+            'Authentication required. Sign in with your Employee ID and PIN.'
+        );
+        return false;
+      }
+
+      // Authenticated operator lacks permission: prompt inline Supervisor/Manager PIN override
+      setPendingOverride({
+        actionLabel: params.actionLabel,
+        permission: params.permission,
+        discountPercent: params.discountPercent,
+        onApproved: (authorizer) => {
+          appendSecurityAudit({
+            action: 'override_granted',
+            outcome: 'allowed',
+            actorEmployeeId: authSession.employeeId,
+            actorRole: verifiedRole ?? authSession.role,
+            authorizerEmployeeId: authorizer.employeeId,
+            authorizerRole: authorizer.role,
+            permission: params.permission,
+            branchId:
+              activeShift?.branchId ??
+              normalizeBranchId(brandSettings.storeBranch),
+            registerNumber: activeShift?.registerNumber,
+            shiftId: activeShift?.id,
+            orderNumber: params.orderNumber,
+            details: `${params.actionLabel} authorized by ${authorizer.employeeId} (${authorizer.role})`,
+          });
+          setPendingOverride(null);
+          params.execute(authorizer.employeeId);
+        },
+      });
+      return false;
+    },
+    [
+      activeShift,
+      appendSecurityAudit,
+      authSession,
+      brandSettings.storeBranch,
+      employees,
+      showNotice,
+      verifiedRole,
+      verifiedSessionResult.ok,
+    ]
+  );
 
   useEffect(() => {
     if (!toastMessage) return;
@@ -1004,6 +1404,15 @@ export default function App() {
   const handleClearReceipt = useCallback(() => {
     if (!ensureCurrentOrderMutable()) return;
     if (currentOrder.items.length === 0) return;
+    if (
+      !requirePermission(
+        'pos:operate',
+        `Clear ${currentOrder.items.length} draft items on Order #${currentOrder.orderNumber}`,
+        { orderNumber: currentOrder.orderNumber }
+      )
+    ) {
+      return;
+    }
     const cancelEntry = createOrderAuditEntry({
       orderNumber: currentOrder.orderNumber,
       action: 'cancelled',
@@ -1089,37 +1498,49 @@ export default function App() {
         ? Math.min(100, Math.max(0, nextTaxPercent))
         : 0;
       const prevTax = currentOrder.taxRatePercent ?? taxPercent;
-      setTaxPercent(clamped);
-      if (clamped !== prevTax) {
-        const entry = createOrderAuditEntry({
-          orderNumber: currentOrder.orderNumber,
-          action: 'tax_adjusted',
-          context: {
-            employeeId: activeShift?.employeeId,
-            employeeRole: activeShift?.role,
-            shiftId: activeShift?.id,
-            registerNumber: currentOrder.registerNumber,
-            timestamp: formatTimestampWithSeconds(),
-          },
-          details: `Tax rate adjusted from ${prevTax}% to ${clamped}%`,
-        });
-        appendOrderAuditEntries([entry]);
-        updateCurrentOrder((order) => ({
-          ...order,
-          taxRatePercent: clamped,
-          auditLog: [...(order.auditLog ?? []), entry],
-        }));
-      }
+      if (clamped === prevTax) return;
+
+      authorizeWithOptionalOverride({
+        permission: 'order:tax_override',
+        actionLabel: `Adjust tax rate from ${prevTax}% to ${clamped}% on Order #${currentOrder.orderNumber}`,
+        orderNumber: currentOrder.orderNumber,
+        auditAction: 'tax_changed',
+        execute: (authorizerId) => {
+          setTaxPercent(clamped);
+          const entry = createOrderAuditEntry({
+            orderNumber: currentOrder.orderNumber,
+            action: 'tax_adjusted',
+            context: {
+              employeeId: activeShift?.employeeId,
+              employeeRole: verifiedRole ?? activeShift?.role,
+              shiftId: activeShift?.id,
+              registerNumber: currentOrder.registerNumber,
+              timestamp: formatTimestampWithSeconds(),
+            },
+            details: `Tax rate adjusted from ${prevTax}% to ${clamped}%${
+              authorizerId ? ` (approved by ${authorizerId})` : ''
+            }`,
+          });
+          appendOrderAuditEntries([entry]);
+          updateCurrentOrder((order) => ({
+            ...order,
+            taxRatePercent: clamped,
+            auditLog: [...(order.auditLog ?? []), entry],
+          }));
+        },
+      });
     },
     [
       activeShift,
       appendOrderAuditEntries,
+      authorizeWithOptionalOverride,
       currentOrder.orderNumber,
       currentOrder.registerNumber,
       currentOrder.taxRatePercent,
       ensureCurrentOrderMutable,
       taxPercent,
       updateCurrentOrder,
+      verifiedRole,
     ]
   );
 
@@ -1130,35 +1551,48 @@ export default function App() {
         ? Math.min(100, Math.max(0, nextDiscountPercent))
         : 0;
       const prevDisc = currentOrder.discountPercent ?? 0;
-      if (clamped !== prevDisc) {
-        const entry = createOrderAuditEntry({
-          orderNumber: currentOrder.orderNumber,
-          action: 'discount_adjusted',
-          context: {
-            employeeId: activeShift?.employeeId,
-            employeeRole: activeShift?.role,
-            shiftId: activeShift?.id,
-            registerNumber: currentOrder.registerNumber,
-            timestamp: formatTimestampWithSeconds(),
-          },
-          details: `Discount adjusted from ${prevDisc}% to ${clamped}%`,
-        });
-        appendOrderAuditEntries([entry]);
-        updateCurrentOrder((order) => ({
-          ...order,
-          discountPercent: clamped,
-          auditLog: [...(order.auditLog ?? []), entry],
-        }));
-      }
+      if (clamped === prevDisc) return;
+
+      authorizeWithOptionalOverride({
+        permission: 'order:discount',
+        actionLabel: `Apply ${clamped}% discount on Order #${currentOrder.orderNumber} (was ${prevDisc}%)`,
+        discountPercent: clamped,
+        orderNumber: currentOrder.orderNumber,
+        auditAction: 'discount_applied',
+        execute: (authorizerId) => {
+          const entry = createOrderAuditEntry({
+            orderNumber: currentOrder.orderNumber,
+            action: 'discount_adjusted',
+            context: {
+              employeeId: activeShift?.employeeId,
+              employeeRole: verifiedRole ?? activeShift?.role,
+              shiftId: activeShift?.id,
+              registerNumber: currentOrder.registerNumber,
+              timestamp: formatTimestampWithSeconds(),
+            },
+            details: `Discount adjusted from ${prevDisc}% to ${clamped}%${
+              authorizerId ? ` (approved by ${authorizerId})` : ''
+            }`,
+          });
+          appendOrderAuditEntries([entry]);
+          updateCurrentOrder((order) => ({
+            ...order,
+            discountPercent: clamped,
+            auditLog: [...(order.auditLog ?? []), entry],
+          }));
+        },
+      });
     },
     [
       activeShift,
       appendOrderAuditEntries,
+      authorizeWithOptionalOverride,
       currentOrder.discountPercent,
       currentOrder.orderNumber,
       currentOrder.registerNumber,
       ensureCurrentOrderMutable,
       updateCurrentOrder,
+      verifiedRole,
     ]
   );
 
@@ -1247,6 +1681,8 @@ export default function App() {
         showEodModal ||
         showBrandModal ||
         showCurrencyModal ||
+        showStaffSecurityModal ||
+        pendingOverride !== null ||
         pendingStaffCheckIn !== null
       ) {
         return;
@@ -1272,6 +1708,8 @@ export default function App() {
     showMenuManager,
     showPrintModal,
     showSalesSummary,
+    showStaffSecurityModal,
+    pendingOverride,
   ]);
 
   // --- Employee Shift & EOD Check-Out Handlers ---
@@ -1331,40 +1769,78 @@ export default function App() {
   );
 
   const handleRequestClockIn = useCallback(
-    (employeeId: string, role: StaffRole) => {
+    (employeeId: string, pin: string): boolean => {
       if (activeShift && activeShift.status !== 'closed') {
         showNotice(
           `${activeShift.employeeId} already has an open shift (${activeShift.id}). Complete EOD or clock out first.`
         );
-        return;
+        return false;
       }
 
-      // Normal staff MUST enter an opening cash float before checking in
-      if (role === 'staff') {
-        setPendingStaffCheckIn(employeeId);
-        return;
-      }
-
-      // Admin and Manager log in directly with no opening float required
-      const shift = startShiftRecord({
+      const branchId = normalizeBranchId(brandSettings.storeBranch);
+      const auth = authenticateEmployee({
         employeeId,
-        role,
-        branchId: normalizeBranchId(brandSettings.storeBranch),
+        pin,
+        branchId,
+        employees,
+      });
+
+      if (!auth.ok || !auth.session || !auth.employee) {
+        appendSecurityAudit({
+          action: 'login_failed',
+          outcome: 'denied',
+          actorEmployeeId: employeeId.trim().toUpperCase() || undefined,
+          branchId,
+          registerNumber: currentOrder.registerNumber || DEFAULT_REGISTER_NUMBER,
+          details: auth.message ?? 'Authentication failed.',
+        });
+        showNotice(auth.message ?? 'Invalid Employee ID or PIN.');
+        return false;
+      }
+
+      // Cashier and Senior Cashier MUST enter an opening cash float before starting shift
+      if (roleRequiresOpeningFloat(auth.employee.role)) {
+        setPendingStaffCheckIn({
+          session: auth.session,
+          employee: auth.employee,
+        });
+        return true;
+      }
+
+      // Supervisor, Manager, and Super Admin log in directly using verified role
+      const shift = startShiftRecord({
+        employeeId: auth.employee.id,
+        role: auth.employee.role,
+        branchId,
         registerNumber: normalizeRegisterNumber(
           currentOrder.registerNumber || DEFAULT_REGISTER_NUMBER
         ),
       });
+      setAuthSession(auth.session);
       setActiveShift(shift);
       bindOrAdvanceOrderForShift(shift);
+      appendSecurityAudit({
+        action: 'login_success',
+        outcome: 'allowed',
+        actorEmployeeId: auth.employee.id,
+        actorRole: auth.employee.role,
+        branchId,
+        registerNumber: shift.registerNumber,
+        shiftId: shift.id,
+        details: `${auth.employee.displayName} (${formatStaffRole(auth.employee.role)}) authenticated cleanly`,
+      });
       showNotice(
-        `${shift.employeeId} (${formatStaffRole(role)}) logged in · ${shift.id} · Reg #${shift.registerNumber}`
+        `${shift.employeeId} (${formatStaffRole(auth.employee.role)}) signed in · ${shift.id} · Reg #${shift.registerNumber}`
       );
+      return true;
     },
     [
       activeShift,
+      appendSecurityAudit,
       bindOrAdvanceOrderForShift,
       brandSettings.storeBranch,
       currentOrder.registerNumber,
+      employees,
       showNotice,
     ]
   );
@@ -1372,23 +1848,36 @@ export default function App() {
   const handleConfirmStaffOpeningFloat = useCallback(
     (openingFloat: number) => {
       if (!pendingStaffCheckIn) return;
+      const { session, employee } = pendingStaffCheckIn;
       const shift = startShiftRecord({
-        employeeId: pendingStaffCheckIn,
-        role: 'staff',
+        employeeId: employee.id,
+        role: employee.role,
         branchId: normalizeBranchId(brandSettings.storeBranch),
         registerNumber: normalizeRegisterNumber(
           currentOrder.registerNumber || DEFAULT_REGISTER_NUMBER
         ),
         openingFloat,
       });
+      setAuthSession(session);
       setActiveShift(shift);
       bindOrAdvanceOrderForShift(shift);
       setPendingStaffCheckIn(null);
+      appendSecurityAudit({
+        action: 'login_success',
+        outcome: 'allowed',
+        actorEmployeeId: employee.id,
+        actorRole: employee.role,
+        branchId: shift.branchId,
+        registerNumber: shift.registerNumber,
+        shiftId: shift.id,
+        details: `${employee.displayName} (${formatStaffRole(employee.role)}) checked in with Opening Float ${formatCurrency(openingFloat)}`,
+      });
       showNotice(
-        `${shift.employeeId} (Staff) checked in · Float ${formatCurrency(openingFloat)} · Reg #${shift.registerNumber}`
+        `${shift.employeeId} (${formatStaffRole(employee.role)}) checked in · Float ${formatCurrency(openingFloat)} · Reg #${shift.registerNumber}`
       );
     },
     [
+      appendSecurityAudit,
       bindOrAdvanceOrderForShift,
       brandSettings.storeBranch,
       currentOrder.registerNumber,
@@ -1405,6 +1894,15 @@ export default function App() {
 
   const handleClockOut = useCallback(() => {
     if (!activeShift) return;
+    if (
+      !requirePermission(
+        'shift:manage',
+        `Quick logout without cash count for ${activeShift.employeeId} (${activeShift.id})`,
+        { auditAction: 'logout' }
+      )
+    ) {
+      return;
+    }
     const clockOutAt = Date.now();
     const durationMs = Math.max(0, clockOutAt - activeShift.clockInAt);
     const completed: CompletedShift = {
@@ -1412,7 +1910,7 @@ export default function App() {
       branchId: activeShift.branchId,
       registerNumber: activeShift.registerNumber,
       employeeId: activeShift.employeeId,
-      role: activeShift.role,
+      role: verifiedRole ?? activeShift.role,
       clockInAt: activeShift.clockInAt,
       clockOutAt,
       durationMs,
@@ -1422,15 +1920,29 @@ export default function App() {
     };
     setShiftLog((prev) => [completed, ...prev].slice(0, 100));
     setActiveShift(null);
+    setAuthSession(null);
     showNotice(
-      `${activeShift.employeeId} (${formatStaffRole(activeShift.role)}) clocked out (${formatShiftDuration(durationMs)})`
+      `${activeShift.employeeId} (${formatStaffRole(verifiedRole ?? activeShift.role)}) clocked out (${formatShiftDuration(durationMs)})`
     );
-  }, [activeShift, showNotice]);
+  }, [activeShift, requirePermission, showNotice, verifiedRole]);
 
   const handleCompleteEodCheckout = useCallback(
     (
       params: CompleteEodPayload
     ): { ok: boolean; report?: EodReport; message?: string } => {
+      if (
+        !requirePermission(
+          'shift:eod_own',
+          `Close EOD for shift ${activeShift?.id ?? 'none'}`,
+          { auditAction: 'eod_closed' }
+        )
+      ) {
+        return {
+          ok: false,
+          message: 'Authenticated shift permission required to close EOD.',
+        };
+      }
+
       const closure = closeShiftEod({
         activeShift,
         registerNumber: params.registerNumber,
@@ -1461,6 +1973,7 @@ export default function App() {
       setEodReports((prev) => [report, ...prev].slice(0, 200));
       setShiftLog((prev) => [closedShift, ...prev].slice(0, 100));
       setActiveShift(null);
+      setAuthSession(null);
       playPrintReceiptSound();
 
       const varianceLabel =
@@ -1480,6 +1993,7 @@ export default function App() {
       activeShift,
       eodReports,
       orders,
+      requirePermission,
       shiftLog,
       showNotice,
       taxPercent,
@@ -1489,6 +2003,13 @@ export default function App() {
   // --- Category Menu CRUD Handlers ---
   const handleAddCategory = useCallback(
     (draft: CategoryDraft) => {
+      if (
+        !requirePermission('menu:manage', `Add category "${draft.label}"`, {
+          auditAction: 'menu_changed',
+        })
+      ) {
+        return;
+      }
       const baseSlug = slugifyId(draft.label);
       const uniqueId = categories.some((c) => c.id === baseSlug)
         ? `${baseSlug}-${Date.now().toString(36).slice(-4)}`
@@ -1505,11 +2026,18 @@ export default function App() {
       setActiveCategory(created.id);
       showNotice(`Added category "${created.label}"`);
     },
-    [categories, showNotice]
+    [categories, requirePermission, showNotice]
   );
 
   const handleUpdateCategory = useCallback(
     (id: CategoryId, draft: CategoryDraft) => {
+      if (
+        !requirePermission('menu:manage', `Update category "${draft.label}"`, {
+          auditAction: 'menu_changed',
+        })
+      ) {
+        return;
+      }
       setCategories((prev) =>
         prev.map((cat) =>
           cat.id === id
@@ -1559,11 +2087,18 @@ export default function App() {
 
       showNotice(`Updated category "${draft.label}"`);
     },
-    [showNotice]
+    [activePrecision, requirePermission, showNotice]
   );
 
   const handleDeleteCategory = useCallback(
     (id: CategoryId) => {
+      if (
+        !requirePermission('menu:manage', `Delete category "${id}"`, {
+          auditAction: 'menu_changed',
+        })
+      ) {
+        return;
+      }
       if (categories.length <= 1) {
         showNotice('At least one category must remain.');
         return;
@@ -1579,12 +2114,21 @@ export default function App() {
         showNotice(`Deleted category "${target.label}"`);
       }
     },
-    [activeCategory, categories, showNotice]
+    [activeCategory, categories, requirePermission, showNotice]
   );
 
   // --- Menu Item CRUD Handlers ---
   const handleAddMenuItemToCatalog = useCallback(
     (draft: MenuItemDraft) => {
+      if (
+        !requirePermission(
+          'menu:manage',
+          `Add menu item "${draft.name}" (${draft.basePrice})`,
+          { auditAction: 'menu_changed' }
+        )
+      ) {
+        return;
+      }
       const baseSlug = slugifyId(draft.name);
       const uniqueId = menuItems.some((m) => m.id === baseSlug)
         ? `${baseSlug}-${Date.now().toString(36).slice(-4)}`
@@ -1604,11 +2148,20 @@ export default function App() {
       setActiveCategory(created.category);
       showNotice(`Added "${created.name}" to menu`);
     },
-    [menuItems, showNotice]
+    [menuItems, requirePermission, showNotice]
   );
 
   const handleUpdateMenuItemInCatalog = useCallback(
     (id: string, draft: MenuItemDraft) => {
+      if (
+        !requirePermission(
+          'price:modify',
+          `Update menu item/price "${draft.name}" (base ${draft.basePrice})`,
+          { auditAction: 'price_changed' }
+        )
+      ) {
+        return;
+      }
       setMenuItems((prev) =>
         prev.map((item) =>
           item.id === id
@@ -1655,43 +2208,139 @@ export default function App() {
 
       showNotice(`Updated "${draft.name}"`);
     },
-    [showNotice]
+    [requirePermission, showNotice]
   );
 
   const handleDeleteMenuItemFromCatalog = useCallback(
     (id: string) => {
+      if (
+        !requirePermission('menu:manage', `Delete menu item "${id}"`, {
+          auditAction: 'menu_changed',
+        })
+      ) {
+        return;
+      }
       const target = menuItems.find((item) => item.id === id);
       setMenuItems((prev) => prev.filter((item) => item.id !== id));
       if (target) {
         showNotice(`Deleted "${target.name}" from menu`);
       }
     },
-    [menuItems, showNotice]
+    [menuItems, requirePermission, showNotice]
   );
 
   const handleResetDefaultMenu = useCallback(() => {
+    if (
+      !requirePermission('menu:reset_defaults', 'Restore default menu catalog', {
+        auditAction: 'menu_changed',
+      })
+    ) {
+      return;
+    }
     setCategories(CATEGORIES);
     setMenuItems(MENU_ITEMS);
     setActiveCategory('roasted-beans');
     showNotice('Restored default Thangam menu');
-  }, [showNotice]);
+  }, [requirePermission, showNotice]);
 
   const handleSaveBrand = useCallback(
     (nextBrand: BrandSettings) => {
+      if (
+        !requirePermission(
+          'settings:brand',
+          `Update brand settings (${nextBrand.storeName})`,
+          { auditAction: 'settings_changed' }
+        )
+      ) {
+        return;
+      }
       setBrandSettings(nextBrand);
       showNotice(`Updated brand, animation & home screen (${nextBrand.storeName})`);
     },
-    [showNotice]
+    [requirePermission, showNotice]
   );
 
   const handleResetBrand = useCallback(() => {
+    if (
+      !requirePermission('settings:brand', 'Reset brand settings to defaults', {
+        auditAction: 'settings_changed',
+      })
+    ) {
+      return;
+    }
     setBrandSettings(DEFAULT_BRAND_SETTINGS);
     showNotice('Restored default Thangam Coffee logo & home screen');
-  }, [showNotice]);
+  }, [requirePermission, showNotice]);
 
-  // --- Currency CRUD & Active/Deactive Handlers ---
+  const handleSaveEmployee = useCallback(
+    (draft: {
+      id: string;
+      displayName: string;
+      role: RbacRole;
+      pin?: string;
+      isActive: boolean;
+    }): { ok: boolean; message?: string } => {
+      const res = manageEmployeeAccount({
+        session: authSession,
+        activeShift,
+        employees,
+        draft,
+      });
+      if (!res.ok || !res.employees) {
+        appendSecurityAudit({
+          action: res.auditAction ?? 'permission_denied',
+          outcome: 'denied',
+          actorEmployeeId: authSession?.employeeId ?? activeShift?.employeeId,
+          actorRole: verifiedRole ?? activeShift?.role,
+          permission:
+            draft.role === 'manager' || draft.role === 'super_admin'
+              ? 'employee:manage_admins'
+              : 'employee:manage',
+          details:
+            res.message ??
+            `Rejected employee change for ${draft.id} (${draft.role})`,
+        });
+        showNotice(res.message ?? 'Not authorized.');
+        return { ok: false, message: res.message };
+      }
+
+      setEmployees(res.employees);
+      appendSecurityAudit({
+        action: res.auditAction ?? 'employee_updated',
+        outcome: 'allowed',
+        actorEmployeeId: authSession?.employeeId,
+        actorRole: verifiedRole ?? authSession?.role,
+        permission:
+          draft.role === 'manager' || draft.role === 'super_admin'
+            ? 'employee:manage_admins'
+            : 'employee:manage',
+        details: `${res.auditAction === 'employee_created' ? 'Created' : 'Updated'} ${res.updatedEmployee?.id} as ${res.updatedEmployee?.role} (active=${res.updatedEmployee?.isActive})`,
+      });
+      showNotice(
+        `Saved ${res.updatedEmployee?.id} (${res.updatedEmployee?.displayName})`
+      );
+      return { ok: true };
+    },
+    [
+      activeShift,
+      appendSecurityAudit,
+      authSession,
+      employees,
+      showNotice,
+      verifiedRole,
+    ]
+  );
+
+  // --- Currency CRUD & Active/Deactive Handlers (Super Admin Only) ---
   const handleSelectActiveCurrency = useCallback(
     (id: string) => {
+      if (
+        !requirePermission('settings:currency', `Switch active currency to ${id}`, {
+          auditAction: 'settings_changed',
+        })
+      ) {
+        return;
+      }
       const target = currencies.find((c) => c.id === id);
       if (!target) return;
       if (!target.isActive) {
@@ -1701,11 +2350,18 @@ export default function App() {
       setActiveCurrencyId(target.id);
       showNotice(`Switched POS currency to ${target.symbol} ${target.code}`);
     },
-    [currencies, showNotice]
+    [currencies, requirePermission, showNotice]
   );
 
   const handleAddCurrency = useCallback(
     (draft: CurrencyDraft) => {
+      if (
+        !requirePermission('settings:currency', `Add currency ${draft.code}`, {
+          auditAction: 'settings_changed',
+        })
+      ) {
+        return;
+      }
       const baseSlug = slugifyId(draft.code || draft.name);
       const uniqueId = currencies.some((c) => c.id === baseSlug)
         ? `${baseSlug}-${Date.now().toString(36).slice(-4)}`
@@ -1722,11 +2378,18 @@ export default function App() {
       setCurrencies((prev) => [...prev, created]);
       showNotice(`Added currency ${created.symbol} ${created.code}`);
     },
-    [currencies, showNotice]
+    [currencies, requirePermission, showNotice]
   );
 
   const handleUpdateCurrency = useCallback(
     (id: string, draft: CurrencyDraft) => {
+      if (
+        !requirePermission('settings:currency', `Update currency ${draft.code}`, {
+          auditAction: 'settings_changed',
+        })
+      ) {
+        return;
+      }
       const nextList = currencies.map((c) =>
         c.id === id
           ? {
@@ -1749,11 +2412,18 @@ export default function App() {
       }
       showNotice(`Updated currency ${draft.symbol} ${draft.code}`);
     },
-    [activeCurrency.id, currencies, showNotice]
+    [activeCurrency.id, currencies, requirePermission, showNotice]
   );
 
   const handleToggleCurrencyActive = useCallback(
     (id: string) => {
+      if (
+        !requirePermission('settings:currency', `Toggle currency ${id}`, {
+          auditAction: 'settings_changed',
+        })
+      ) {
+        return;
+      }
       const target = currencies.find((c) => c.id === id);
       if (!target) return;
       const activeList = currencies.filter((c) => c.isActive);
@@ -1784,11 +2454,18 @@ export default function App() {
           : `Deactivated currency ${target.symbol} ${target.code}`
       );
     },
-    [activeCurrency.id, currencies, showNotice]
+    [activeCurrency.id, currencies, requirePermission, showNotice]
   );
 
   const handleDeleteCurrency = useCallback(
     (id: string) => {
+      if (
+        !requirePermission('settings:currency', `Delete currency ${id}`, {
+          auditAction: 'settings_changed',
+        })
+      ) {
+        return;
+      }
       const target = currencies.find((c) => c.id === id);
       if (!target) return;
       const remaining = currencies.filter((c) => c.id !== id);
@@ -1805,14 +2482,23 @@ export default function App() {
       }
       showNotice(`Deleted currency ${target.symbol} ${target.code}`);
     },
-    [activeCurrency.id, currencies, showNotice]
+    [activeCurrency.id, currencies, requirePermission, showNotice]
   );
 
   const handleResetDefaultCurrencies = useCallback(() => {
+    if (
+      !requirePermission(
+        'settings:currency',
+        'Reset currencies to defaults',
+        { auditAction: 'settings_changed' }
+      )
+    ) {
+      return;
+    }
     setCurrencies(DEFAULT_CURRENCIES);
     setActiveCurrencyId(DEFAULT_ACTIVE_CURRENCY.id);
     showNotice('Restored default currencies');
-  }, [showNotice]);
+  }, [requirePermission, showNotice]);
 
   const recordOrderInCustomerHistory = useCallback(
     (orderToRecord: Order, timestamp: string) => {
@@ -1960,6 +2646,16 @@ export default function App() {
   );
 
   const handleCompleteOrder = useCallback(() => {
+    if (
+      !requirePermission(
+        'pos:operate',
+        `Complete payment on Order #${currentOrder.orderNumber}`,
+        { orderNumber: currentOrder.orderNumber }
+      )
+    ) {
+      return false;
+    }
+
     const shiftGuard = validateShiftTransactionAccess(
       currentOrder,
       activeShift,
@@ -2011,6 +2707,7 @@ export default function App() {
     currentOrder,
     eodReports,
     recordOrderInCustomerHistory,
+    requirePermission,
     shiftLog,
     showNotice,
     totals,
@@ -2118,86 +2815,103 @@ export default function App() {
         return;
       }
 
-      if (printTimerRef.current !== null) {
-        window.clearTimeout(printTimerRef.current);
-        printTimerRef.current = null;
-      }
-
-      const voidedOrderNumber = currentOrder.orderNumber;
-      const actorCtx = buildActorContext(new Date());
-      const transition = voidOrCancelOrder(currentOrder, {
-        reason,
-        context: actorCtx,
-      });
-      appendOrderAuditEntries(transition.auditEntries);
-
-      const updatedOrders = orders.some(
-        (o) => o.orderNumber === voidedOrderNumber
-      )
-        ? orders.map((o) =>
-            o.orderNumber === voidedOrderNumber ? transition.order : o
-          )
-        : [...orders, transition.order];
-
-      const remainingOpenOrders = updatedOrders
-        .filter((o) => o.status === 'open')
-        .sort((a, b) => b.orderNumber - a.orderNumber);
-
-      setShowPrintModal(false);
-      setIsPrintingReceipt(false);
-
-      if (remainingOpenOrders.length > 0) {
-        const nextActive = remainingOpenOrders[0];
-        setOrders(updatedOrders);
-        setActiveOrderNumber(nextActive.orderNumber);
-        const lastLine = nextActive.items[nextActive.items.length - 1] ?? null;
-        setSelectedLineId(lastLine ? lastLine.id : null);
-        if (lastLine) {
-          setActiveCategory(lastLine.category);
+      const executeVoid = (authorizerId?: string) => {
+        if (printTimerRef.current !== null) {
+          window.clearTimeout(printTimerRef.current);
+          printTimerRef.current = null;
         }
-        showNotice(
-          `Order #${voidedOrderNumber} ${transition.order.status} (audit logged) · Active: Order #${nextActive.orderNumber}`
-        );
-        return;
-      }
 
-      const maxOrderNum = updatedOrders.reduce(
-        (max, o) => Math.max(max, o.orderNumber),
-        voidedOrderNumber
-      );
-      const freshOrderNumber = maxOrderNum + 1;
-      const freshOrder: Order = {
-        orderNumber: freshOrderNumber,
-        registerNumber:
-          activeShift?.registerNumber ??
-          (currentOrder.registerNumber || DEFAULT_REGISTER_NUMBER),
-        branchId:
-          activeShift?.branchId ?? normalizeBranchId(brandSettings.storeBranch),
-        shiftId: activeShift?.id,
-        location: currentOrder.location,
-        paymentType: 'Cash',
-        items: [],
-        paidInput: '',
-        taxRatePercent: taxPercent,
-        discountPercent: 0,
-        serviceChargePercent: 0,
-        currencyCode: activeCurrency.code,
-        employeeId: activeShift?.employeeId,
-        employeeRole: activeShift?.role,
-        createdAt: formatTimestampWithSeconds(),
-        status: 'open',
-        paymentStatus: 'unpaid',
+        const voidedOrderNumber = currentOrder.orderNumber;
+        const actorCtx = buildActorContext(new Date());
+        const combinedReason = authorizerId
+          ? `${reason?.trim() || 'Cashier voided open order'} (Authorized by ${authorizerId})`
+          : reason;
+        const transition = voidOrCancelOrder(currentOrder, {
+          reason: combinedReason,
+          context: actorCtx,
+        });
+        appendOrderAuditEntries(transition.auditEntries);
+
+        const updatedOrders = orders.some(
+          (o) => o.orderNumber === voidedOrderNumber
+        )
+          ? orders.map((o) =>
+              o.orderNumber === voidedOrderNumber ? transition.order : o
+            )
+          : [...orders, transition.order];
+
+        const remainingOpenOrders = updatedOrders
+          .filter((o) => o.status === 'open')
+          .sort((a, b) => b.orderNumber - a.orderNumber);
+
+        setShowPrintModal(false);
+        setIsPrintingReceipt(false);
+
+        if (remainingOpenOrders.length > 0) {
+          const nextActive = remainingOpenOrders[0];
+          setOrders(updatedOrders);
+          setActiveOrderNumber(nextActive.orderNumber);
+          const lastLine = nextActive.items[nextActive.items.length - 1] ?? null;
+          setSelectedLineId(lastLine ? lastLine.id : null);
+          if (lastLine) {
+            setActiveCategory(lastLine.category);
+          }
+          showNotice(
+            `Order #${voidedOrderNumber} ${transition.order.status} (audit logged) · Active: Order #${nextActive.orderNumber}`
+          );
+          return;
+        }
+
+        const maxOrderNum = updatedOrders.reduce(
+          (max, o) => Math.max(max, o.orderNumber),
+          voidedOrderNumber
+        );
+        const freshOrderNumber = maxOrderNum + 1;
+        const freshOrder: Order = {
+          orderNumber: freshOrderNumber,
+          registerNumber:
+            activeShift?.registerNumber ??
+            (currentOrder.registerNumber || DEFAULT_REGISTER_NUMBER),
+          branchId:
+            activeShift?.branchId ?? normalizeBranchId(brandSettings.storeBranch),
+          shiftId: activeShift?.id,
+          location: currentOrder.location,
+          paymentType: 'Cash',
+          items: [],
+          paidInput: '',
+          taxRatePercent: taxPercent,
+          discountPercent: 0,
+          serviceChargePercent: 0,
+          currencyCode: activeCurrency.code,
+          employeeId: activeShift?.employeeId,
+          employeeRole: activeShift?.role,
+          createdAt: formatTimestampWithSeconds(),
+          status: 'open',
+          paymentStatus: 'unpaid',
+        };
+
+        setOrders([...updatedOrders, freshOrder]);
+        setActiveOrderNumber(freshOrderNumber);
+        setSelectedLineId(null);
+        showNotice(`Order #${voidedOrderNumber} ${transition.order.status} (audit logged)`);
       };
 
-      setOrders([...updatedOrders, freshOrder]);
-      setActiveOrderNumber(freshOrderNumber);
-      setSelectedLineId(null);
-      showNotice(`Order #${voidedOrderNumber} ${transition.order.status} (audit logged)`);
+      authorizeWithOptionalOverride({
+        permission: 'order:void',
+        actionLabel: `Void Order #${currentOrder.orderNumber}${
+          reason?.trim() ? ` (${reason.trim()})` : ''
+        }`,
+        orderNumber: currentOrder.orderNumber,
+        auditAction: 'void_executed',
+        execute: executeVoid,
+      });
     },
     [
       activeCurrency.code,
       activeShift,
       appendOrderAuditEntries,
+      authorizeWithOptionalOverride,
+      brandSettings.storeBranch,
       buildActorContext,
       currentOrder,
       orders,
@@ -2222,31 +2936,48 @@ export default function App() {
         showNotice(`Active shift ${activeShift.id} is closed.`);
         return false;
       }
-      const actorCtx = buildActorContext(new Date());
-      const transition = refundCompletedOrder(currentOrder, totals, {
-        reason,
-        context: actorCtx,
-      });
-      if (!transition.ok) {
-        if (transition.reason === 'missing_reason') {
-          showNotice('Enter a refund reason before issuing a refund.');
-        } else {
+      if (!reason.trim()) {
+        showNotice('Enter a refund reason before issuing a refund.');
+        return false;
+      }
+
+      const executeRefund = (authorizerId?: string) => {
+        const actorCtx = buildActorContext(new Date());
+        const combinedReason = authorizerId
+          ? `${reason.trim()} (Authorized by ${authorizerId})`
+          : reason.trim();
+        const transition = refundCompletedOrder(currentOrder, totals, {
+          reason: combinedReason,
+          context: actorCtx,
+        });
+        if (!transition.ok) {
           showNotice(
             `Order #${currentOrder.orderNumber} cannot be refunded (${transition.reason}).`
           );
+          return;
         }
-        return false;
-      }
-      appendOrderAuditEntries(transition.auditEntries);
-      updateCurrentOrder(() => transition.order);
-      showNotice(
-        `Refunded Order #${currentOrder.orderNumber} (${formatCurrency(totals.total)}) · Audit logged`
-      );
-      return true;
+        appendOrderAuditEntries(transition.auditEntries);
+        updateCurrentOrder(() => transition.order);
+        showNotice(
+          `Refunded Order #${currentOrder.orderNumber} (${formatCurrency(totals.total)}) · Audit logged`
+        );
+      };
+
+      const ranImmediately = authorizeWithOptionalOverride({
+        permission: 'order:refund',
+        actionLabel: `Refund Order #${currentOrder.orderNumber} (${formatCurrency(totals.total)}): ${reason.trim()}`,
+        orderNumber: currentOrder.orderNumber,
+        auditAction: 'refund_executed',
+        execute: executeRefund,
+      });
+      // Close inline refund form if immediately authorized or handed off to Supervisor override modal
+      return ranImmediately || Boolean(authSession && verifiedSessionResult.ok);
     },
     [
       activeShift,
       appendOrderAuditEntries,
+      authSession,
+      authorizeWithOptionalOverride,
       buildActorContext,
       currentOrder,
       eodReports,
@@ -2254,6 +2985,7 @@ export default function App() {
       showNotice,
       totals,
       updateCurrentOrder,
+      verifiedSessionResult.ok,
     ]
   );
 
@@ -2370,7 +3102,7 @@ export default function App() {
                 : 'order-1 xl:order-2'
             } flex items-center justify-center`}
           >
-            {isManagerOrSuperAdmin ? (
+            {canManageBrand ? (
               <button
                 type="button"
                 onClick={() => setShowBrandModal(true)}
@@ -2450,65 +3182,93 @@ export default function App() {
               />
             </div>
 
-            {isManagerOrSuperAdmin ? (
+            {(canManageCurrency ||
+              canManageBrand ||
+              canManageMenu ||
+              canViewSalesSummary ||
+              canManageEmployees ||
+              canViewSecurityAudit) ? (
               <div className="flex items-center justify-end gap-1.5 sm:gap-2 shrink-0 xl:order-3 flex-wrap">
-                <button
-                  type="button"
-                  onClick={() => setShowCurrencyModal(true)}
-                  title="Add, edit, activate/deactivate, delete or switch currency"
-                  className="pos-tile h-9 px-2.5 sm:px-3 rounded-lg flex items-center gap-1.5 text-[12px] sm:text-[12.5px] font-bold text-[#442818] cursor-pointer whitespace-nowrap shrink-0"
-                >
-                  <Coins
-                    className="w-3.5 h-3.5 text-[#5c3620] shrink-0"
-                    strokeWidth={2.2}
-                  />
-                  <span className="font-mono">
-                    {activeCurrency.symbol} {activeCurrency.code}
-                  </span>
-                </button>
+                {canManageCurrency && (
+                  <button
+                    type="button"
+                    onClick={() => setShowCurrencyModal(true)}
+                    title="Super Admin: Add, edit, activate/deactivate, delete or switch currency"
+                    className="pos-tile h-9 px-2.5 sm:px-3 rounded-lg flex items-center gap-1.5 text-[12px] sm:text-[12.5px] font-bold text-[#442818] cursor-pointer whitespace-nowrap shrink-0"
+                  >
+                    <Coins
+                      className="w-3.5 h-3.5 text-[#5c3620] shrink-0"
+                      strokeWidth={2.2}
+                    />
+                    <span className="font-mono">
+                      {activeCurrency.symbol} {activeCurrency.code}
+                    </span>
+                  </button>
+                )}
 
-                <button
-                  type="button"
-                  onClick={() => setShowBrandModal(true)}
-                  title="Change store logo, title animation & home screen"
-                  className="pos-tile h-9 px-2.5 sm:px-3 rounded-lg flex items-center gap-1.5 text-[12px] sm:text-[12.5px] font-bold text-[#442818] cursor-pointer whitespace-nowrap shrink-0"
-                >
-                  <Pencil
-                    className="w-3.5 h-3.5 text-[#5c3620] shrink-0"
-                    strokeWidth={2.3}
-                  />
-                  <span className="hidden sm:inline">Home &amp; Logo</span>
-                  <span className="sm:hidden">Logo</span>
-                </button>
+                {canManageBrand && (
+                  <button
+                    type="button"
+                    onClick={() => setShowBrandModal(true)}
+                    title="Change store logo, title animation & home screen"
+                    className="pos-tile h-9 px-2.5 sm:px-3 rounded-lg flex items-center gap-1.5 text-[12px] sm:text-[12.5px] font-bold text-[#442818] cursor-pointer whitespace-nowrap shrink-0"
+                  >
+                    <Pencil
+                      className="w-3.5 h-3.5 text-[#5c3620] shrink-0"
+                      strokeWidth={2.3}
+                    />
+                    <span className="hidden sm:inline">Home &amp; Logo</span>
+                    <span className="sm:hidden">Logo</span>
+                  </button>
+                )}
 
-                <button
-                  type="button"
-                  onClick={() => setShowMenuManager(true)}
-                  className="pos-tile h-9 px-2.5 sm:px-3 rounded-lg flex items-center gap-1.5 text-[12px] sm:text-[12.5px] font-bold text-[#442818] cursor-pointer whitespace-nowrap shrink-0"
-                >
-                  <SlidersHorizontal
-                    className="w-4 h-4 text-[#5c3620] shrink-0"
-                    strokeWidth={2.2}
-                  />
-                  <span className="hidden sm:inline">Manage Menu</span>
-                  <span className="sm:hidden">Menu</span>
-                </button>
+                {canManageMenu && (
+                  <button
+                    type="button"
+                    onClick={() => setShowMenuManager(true)}
+                    className="pos-tile h-9 px-2.5 sm:px-3 rounded-lg flex items-center gap-1.5 text-[12px] sm:text-[12.5px] font-bold text-[#442818] cursor-pointer whitespace-nowrap shrink-0"
+                  >
+                    <SlidersHorizontal
+                      className="w-4 h-4 text-[#5c3620] shrink-0"
+                      strokeWidth={2.2}
+                    />
+                    <span className="hidden sm:inline">Manage Menu</span>
+                    <span className="sm:hidden">Menu</span>
+                  </button>
+                )}
 
-                <button
-                  type="button"
-                  onClick={() => {
-                    setSummaryRefreshToken((n) => n + 1);
-                    setShowSalesSummary(true);
-                  }}
-                  className="pos-tile h-9 px-2.5 sm:px-3 rounded-lg flex items-center gap-1.5 text-[12px] sm:text-[12.5px] font-bold text-[#442818] cursor-pointer whitespace-nowrap shrink-0"
-                >
-                  <BarChart3
-                    className="w-4 h-4 text-[#5c3620] shrink-0"
-                    strokeWidth={2.2}
-                  />
-                  <span className="hidden sm:inline">Sales Summary</span>
-                  <span className="sm:hidden">Sales</span>
-                </button>
+                {canViewSalesSummary && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSummaryRefreshToken((n) => n + 1);
+                      setShowSalesSummary(true);
+                    }}
+                    className="pos-tile h-9 px-2.5 sm:px-3 rounded-lg flex items-center gap-1.5 text-[12px] sm:text-[12.5px] font-bold text-[#442818] cursor-pointer whitespace-nowrap shrink-0"
+                  >
+                    <BarChart3
+                      className="w-4 h-4 text-[#5c3620] shrink-0"
+                      strokeWidth={2.2}
+                    />
+                    <span className="hidden sm:inline">Sales Summary</span>
+                    <span className="sm:hidden">Sales</span>
+                  </button>
+                )}
+
+                {(canManageEmployees || canViewSecurityAudit) && (
+                  <button
+                    type="button"
+                    onClick={() => setShowStaffSecurityModal(true)}
+                    className="pos-tile h-9 px-2.5 sm:px-3 rounded-lg flex items-center gap-1.5 text-[12px] sm:text-[12.5px] font-bold text-[#442818] cursor-pointer whitespace-nowrap shrink-0"
+                  >
+                    <ShieldCheck
+                      className="w-4 h-4 text-[#2d5a3b] shrink-0"
+                      strokeWidth={2.2}
+                    />
+                    <span className="hidden sm:inline">Staff &amp; Security</span>
+                    <span className="sm:hidden">Security</span>
+                  </button>
+                )}
               </div>
             ) : (
               <div
@@ -2594,11 +3354,11 @@ export default function App() {
                   No items in {activeCategoryConfig.label} yet
                 </p>
                 <p className="text-[12px] text-[#75553e] max-w-[220px]">
-                  {isManagerOrSuperAdmin
+                  {canManageMenu
                     ? 'Add your first product to start ringing up orders in this category.'
                     : 'Ask a Manager or Super Admin to add products to this category.'}
                 </p>
-                {isManagerOrSuperAdmin && (
+                {canManageMenu && (
                   <button
                     type="button"
                     onClick={() => setShowMenuManager(true)}
@@ -2949,7 +3709,7 @@ export default function App() {
       )}
 
       {/* Manager & Super Admin Sales & Collection Summary Modal */}
-      {isManagerOrSuperAdmin && showSalesSummary && (
+      {canViewSalesSummary && showSalesSummary && (
         <SalesSummaryModal
           storageKey={STORAGE_KEY}
           categories={categories}
@@ -2966,11 +3726,12 @@ export default function App() {
       )}
 
       {/* Category & Item Menu Manager Modal (Manager & Super Admin Only) */}
-      {isManagerOrSuperAdmin && showMenuManager && (
+      {canManageMenu && showMenuManager && (
         <MenuManagerModal
           categories={categories}
           menuItems={menuItems}
           initialCategoryId={activeCategoryConfig.id}
+          canResetDefaults={canResetMenuDefaults}
           onAddCategory={handleAddCategory}
           onUpdateCategory={handleUpdateCategory}
           onDeleteCategory={handleDeleteCategory}
@@ -3009,7 +3770,7 @@ export default function App() {
       )}
 
       {/* Customizable Store Logo, Title Animation & Home Screen Modal (Manager & Super Admin Only) */}
-      {isManagerOrSuperAdmin && showBrandModal && (
+      {canManageBrand && showBrandModal && (
         <BrandSettingsModal
           brand={brandSettings}
           onSave={handleSaveBrand}
@@ -3018,8 +3779,8 @@ export default function App() {
         />
       )}
 
-      {/* Currency Manager (Manager & Super Admin Only) */}
-      {isManagerOrSuperAdmin && showCurrencyModal && (
+      {/* Currency Manager (Super Admin Only) */}
+      {canManageCurrency && showCurrencyModal && (
         <CurrencySettingsModal
           currencies={currencies}
           activeCurrencyId={activeCurrency.id}
@@ -3033,10 +3794,64 @@ export default function App() {
         />
       )}
 
-      {/* Mandatory Opening Cash Float Modal for Normal Staff Check-In */}
+      {/* Staff Accounts & Security Audit Modal (Manager & Super Admin Only) */}
+      {(canManageEmployees || canViewSecurityAudit) &&
+        showStaffSecurityModal &&
+        authSession &&
+        verifiedRole && (
+          <StaffSecurityModal
+            currentRole={verifiedRole}
+            currentEmployeeId={authSession.employeeId}
+            employees={employees}
+            securityAuditLog={securityAuditLog}
+            canManageEmployees={canManageEmployees}
+            canManageAdmins={canManageAdmins}
+            canViewAudit={canViewSecurityAudit}
+            onSaveEmployee={handleSaveEmployee}
+            onClose={() => setShowStaffSecurityModal(false)}
+          />
+        )}
+
+      {/* Supervisor / Manager PIN Override Modal (Preserves Cashier Active Session) */}
+      {pendingOverride && (
+        <AuthorizationOverrideModal
+          actionLabel={pendingOverride.actionLabel}
+          requiredPermission={pendingOverride.permission}
+          discountPercent={pendingOverride.discountPercent}
+          actorLabel={
+            authSession
+              ? `${authSession.employeeId} (${formatStaffRole(verifiedRole ?? authSession.role)})`
+              : 'Unauthenticated'
+          }
+          branchId={
+            activeShift?.branchId ?? normalizeBranchId(brandSettings.storeBranch)
+          }
+          employees={employees}
+          onApproved={pendingOverride.onApproved}
+          onDeniedAttempt={(details) => {
+            appendSecurityAudit({
+              action: 'override_denied',
+              outcome: 'denied',
+              actorEmployeeId: authSession?.employeeId,
+              actorRole: verifiedRole ?? authSession?.role,
+              permission: pendingOverride.permission,
+              branchId:
+                activeShift?.branchId ??
+                normalizeBranchId(brandSettings.storeBranch),
+              registerNumber: activeShift?.registerNumber,
+              shiftId: activeShift?.id,
+              details,
+            });
+          }}
+          onCancel={() => setPendingOverride(null)}
+        />
+      )}
+
+      {/* Mandatory Opening Cash Float Modal for Cashier & Senior Cashier Check-In */}
       {pendingStaffCheckIn && (
         <OpeningFloatModal
-          employeeId={pendingStaffCheckIn}
+          employeeId={pendingStaffCheckIn.employee.id}
+          roleLabel={formatStaffRole(pendingStaffCheckIn.employee.role)}
           registerNumber={currentOrder.registerNumber || DEFAULT_REGISTER_NUMBER}
           branchId={normalizeBranchId(brandSettings.storeBranch)}
           onConfirm={handleConfirmStaffOpeningFloat}

@@ -36,6 +36,7 @@ import {
   normalizeBranchId,
   validateEodClosure,
 } from '../domain/eod';
+import { hasPermission, normalizeRbacRole } from '../domain/auth';
 import {
   ActiveShift,
   BrandSettings,
@@ -1597,7 +1598,8 @@ export function EodCheckoutModal({
 
                 <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
                   <div>
-                    {activeShift.role !== 'staff' && onQuickClockOut && (
+                    {hasPermission(normalizeRbacRole(activeShift.role), 'shift:manage') &&
+                      onQuickClockOut && (
                       <button
                         type="button"
                         onClick={() => {
