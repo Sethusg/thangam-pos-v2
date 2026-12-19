@@ -36,6 +36,15 @@ import {
   subtractMoney,
 } from './domain/finance';
 import {
+  completeOrderWithPayment,
+  createOrderAuditEntry,
+  derivePaymentStatus,
+  isOrderLocked,
+  recordReceiptPrint,
+  refundCompletedOrder,
+  voidOrCancelOrder,
+} from './domain/orders';
+import {
   ActiveShift,
   AddInOption,
   BrandAnimationStyle,
@@ -51,6 +60,7 @@ import {
   MenuItem,
   ModifierType,
   Order,
+  OrderAuditEntry,
   OrderLineItem,
   OrderLocation,
   PaymentType,
@@ -101,6 +111,7 @@ const BRAND_STORAGE_KEY = 'thangam_coffee_pos_brand_v1';
 const CUSTOMERS_STORAGE_KEY = 'thangam_coffee_pos_customers_v1';
 const CURRENCIES_STORAGE_KEY = 'thangam_coffee_pos_currencies_v1';
 const ACTIVE_CURRENCY_STORAGE_KEY = 'thangam_coffee_pos_active_currency_v1';
+const ORDER_AUDIT_STORAGE_KEY = 'thangam_pos_v2_order_audit_v1';
 const MODIFIERS: ModifierType[] = ['No', 'Add', 'Lite', 'Extra'];
 const SIZES: ProductSize[] = ['Small', 'Medium', 'Large'];
 type MobilePosTab = 'menu' | 'customize' | 'receipt' | 'checkout';
@@ -143,7 +154,13 @@ function loadSavedOrders(): Order[] {
       if (allLegacySeed) {
         return INITIAL_ORDERS;
       }
-      return parsed;
+      return parsed.map((o) =>
+        o.status === 'open' &&
+        o.paymentStatus === 'paid' &&
+        !(o.paymentTransactions?.some((tx) => tx.status === 'captured'))
+          ? { ...o, paymentStatus: undefined }
+          : o
+      );
     }
   } catch {
     // Fallback to initial seeded orders if storage is unavailable
@@ -386,6 +403,17 @@ function loadSavedCustomers(): CustomerProfile[] {
   return INITIAL_CUSTOMERS;
 }
 
+function loadOrderAuditLog(): OrderAuditEntry[] {
+  try {
+    const raw = localStorage.getItem(ORDER_AUDIT_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? (parsed as OrderAuditEntry[]) : [];
+  } catch {
+    return [];
+  }
+}
+
 function createUid(prefix: string): string {
   return `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
 }
@@ -418,6 +446,9 @@ export default function App() {
   );
   const [activeCurrencyId, setActiveCurrencyId] = useState<string>(() =>
     loadActiveCurrencyId(loadSavedCurrencies())
+  );
+  const [orderAuditLog, setOrderAuditLog] = useState<OrderAuditEntry[]>(() =>
+    loadOrderAuditLog()
   );
   const [mobileTab, setMobileTab] = useState<MobilePosTab>('menu');
   const [activeOrderNumber, setActiveOrderNumber] = useState<number>(() => {
@@ -599,6 +630,19 @@ export default function App() {
     }
   }, [activeCurrency.id]);
 
+  useEffect(() => {
+    try {
+      localStorage.setItem(ORDER_AUDIT_STORAGE_KEY, JSON.stringify(orderAuditLog));
+    } catch {
+      // Ignore quota errors
+    }
+  }, [orderAuditLog]);
+
+  const appendOrderAuditEntries = useCallback((entries: OrderAuditEntry[]) => {
+    if (entries.length === 0) return;
+    setOrderAuditLog((prev) => [...entries, ...prev].slice(0, 500));
+  }, []);
+
   const showNotice = useCallback((msg: string) => {
     setToastMessage(msg);
   }, []);
@@ -648,6 +692,16 @@ export default function App() {
       activePrecision,
     ]
   );
+
+  const currentOrderLocked = isOrderLocked(currentOrder);
+
+  const ensureCurrentOrderMutable = useCallback((): boolean => {
+    if (!isOrderLocked(currentOrder)) return true;
+    showNotice(
+      `Order #${currentOrder.orderNumber} is ${currentOrder.status} and locked. Start a Next Order or issue a Refund.`
+    );
+    return false;
+  }, [currentOrder, showNotice]);
 
   const updateCurrentOrder = useCallback(
     (updater: (order: Order) => Order) => {
@@ -700,6 +754,7 @@ export default function App() {
   // Add item to receipt when clicking a product tile
   const handleAddMenuItem = useCallback(
     (item: MenuItem) => {
+      if (!ensureCurrentOrderMutable()) return;
       const size = item.sizePrices
         ? preferredSize ?? item.defaultSize ?? 'Medium'
         : undefined;
@@ -722,7 +777,7 @@ export default function App() {
       }));
       setSelectedLineId(newLine.id);
     },
-    [preferredSize, updateCurrentOrder]
+    [ensureCurrentOrderMutable, preferredSize, updateCurrentOrder]
   );
 
   // Select size: update selected line if it supports sizes, else update preferred default size
@@ -730,6 +785,7 @@ export default function App() {
     (size: ProductSize) => {
       setPreferredSize(size);
       if (selectedLine && selectedMenuItem?.sizePrices) {
+        if (!ensureCurrentOrderMutable()) return;
         const nextPrice = selectedMenuItem.sizePrices[size];
         updateCurrentOrder((order) => ({
           ...order,
@@ -741,12 +797,13 @@ export default function App() {
         }));
       }
     },
-    [selectedLine, selectedMenuItem, updateCurrentOrder]
+    [ensureCurrentOrderMutable, selectedLine, selectedMenuItem, updateCurrentOrder]
   );
 
   // Toggle or update add-in on the selected receipt line
   const handleToggleAddIn = useCallback(
     (addIn: AddInOption) => {
+      if (!ensureCurrentOrderMutable()) return;
       // Find target line: prefer selectedLine if it matches category, else latest item in active category
       let targetLine: OrderLineItem | undefined =
         selectedLine && selectedLine.category === activeCategory
@@ -816,6 +873,7 @@ export default function App() {
       activeCategoryConfig.label,
       activeModifier,
       currentOrder.items,
+      ensureCurrentOrderMutable,
       selectedLine,
       showNotice,
       updateCurrentOrder,
@@ -839,6 +897,7 @@ export default function App() {
 
   const handleRemoveLine = useCallback(
     (lineId: string) => {
+      if (!ensureCurrentOrderMutable()) return;
       updateCurrentOrder((order) => ({
         ...order,
         items: order.items.filter((l) => l.id !== lineId),
@@ -847,11 +906,12 @@ export default function App() {
         setSelectedLineId(null);
       }
     },
-    [selectedLineId, updateCurrentOrder]
+    [ensureCurrentOrderMutable, selectedLineId, updateCurrentOrder]
   );
 
   const handleRemoveAddIn = useCallback(
     (lineId: string, addInInstanceId: string) => {
+      if (!ensureCurrentOrderMutable()) return;
       updateCurrentOrder((order) => ({
         ...order,
         items: order.items.map((line) =>
@@ -864,32 +924,63 @@ export default function App() {
         ),
       }));
     },
-    [updateCurrentOrder]
+    [ensureCurrentOrderMutable, updateCurrentOrder]
   );
 
   const handleClearReceipt = useCallback(() => {
+    if (!ensureCurrentOrderMutable()) return;
     if (currentOrder.items.length === 0) return;
+    const cancelEntry = createOrderAuditEntry({
+      orderNumber: currentOrder.orderNumber,
+      action: 'cancelled',
+      context: {
+        employeeId: activeShift?.employeeId,
+        employeeRole: activeShift?.role,
+        shiftId: activeShift?.id,
+        branchId: activeShift?.branchId,
+        registerNumber: currentOrder.registerNumber,
+        timestamp: formatTimestampWithSeconds(),
+      },
+      previousStatus: currentOrder.status,
+      nextStatus: 'open',
+      details: `Cleared ${currentOrder.items.length} items from Order #${currentOrder.orderNumber}`,
+    });
+    appendOrderAuditEntries([cancelEntry]);
     updateCurrentOrder((order) => ({
       ...order,
       items: [],
       paidInput: '',
       discountPercent: 0,
       printedAt: undefined,
+      paymentStatus: 'unpaid',
       status: 'open',
+      auditLog: [...(order.auditLog ?? []), cancelEntry],
     }));
     setSelectedLineId(null);
     showNotice(`Cleared all items from Order #${currentOrder.orderNumber}`);
-  }, [currentOrder.items.length, currentOrder.orderNumber, showNotice, updateCurrentOrder]);
+  }, [
+    activeShift,
+    appendOrderAuditEntries,
+    currentOrder.items.length,
+    currentOrder.orderNumber,
+    currentOrder.registerNumber,
+    currentOrder.status,
+    ensureCurrentOrderMutable,
+    showNotice,
+    updateCurrentOrder,
+  ]);
 
   const handleChangeLocation = useCallback(
     (location: OrderLocation) => {
+      if (!ensureCurrentOrderMutable()) return;
       updateCurrentOrder((order) => ({ ...order, location }));
     },
-    [updateCurrentOrder]
+    [ensureCurrentOrderMutable, updateCurrentOrder]
   );
 
   const handleChangePaymentType = useCallback(
     (paymentType: PaymentType) => {
+      if (!ensureCurrentOrderMutable()) return;
       updateCurrentOrder((order) => {
         const currentTotals = calculateOrderTotals(
           order.items,
@@ -904,90 +995,150 @@ export default function App() {
           paymentType !== 'Cash' &&
           order.paidInput === '' &&
           currentTotals.total > 0;
+        const nextPaidInput = shouldAutoFill
+          ? currentTotals.total.toFixed(activePrecision)
+          : order.paidInput;
         return {
           ...order,
           paymentType,
-          paidInput: shouldAutoFill
-            ? currentTotals.total.toFixed(activePrecision)
-            : order.paidInput,
+          paidInput: nextPaidInput,
         };
       });
     },
-    [activePrecision, taxPercent, updateCurrentOrder]
+    [activePrecision, ensureCurrentOrderMutable, taxPercent, updateCurrentOrder]
   );
 
   const handleChangeTaxPercent = useCallback(
     (nextTaxPercent: number) => {
+      if (!ensureCurrentOrderMutable()) return;
       const clamped = Number.isFinite(nextTaxPercent)
         ? Math.min(100, Math.max(0, nextTaxPercent))
         : 0;
+      const prevTax = currentOrder.taxRatePercent ?? taxPercent;
       setTaxPercent(clamped);
-      updateCurrentOrder((order) => ({
-        ...order,
-        taxRatePercent: clamped,
-      }));
+      if (clamped !== prevTax) {
+        const entry = createOrderAuditEntry({
+          orderNumber: currentOrder.orderNumber,
+          action: 'tax_adjusted',
+          context: {
+            employeeId: activeShift?.employeeId,
+            employeeRole: activeShift?.role,
+            shiftId: activeShift?.id,
+            registerNumber: currentOrder.registerNumber,
+            timestamp: formatTimestampWithSeconds(),
+          },
+          details: `Tax rate adjusted from ${prevTax}% to ${clamped}%`,
+        });
+        appendOrderAuditEntries([entry]);
+        updateCurrentOrder((order) => ({
+          ...order,
+          taxRatePercent: clamped,
+          auditLog: [...(order.auditLog ?? []), entry],
+        }));
+      }
     },
-    [updateCurrentOrder]
+    [
+      activeShift,
+      appendOrderAuditEntries,
+      currentOrder.orderNumber,
+      currentOrder.registerNumber,
+      currentOrder.taxRatePercent,
+      ensureCurrentOrderMutable,
+      taxPercent,
+      updateCurrentOrder,
+    ]
   );
 
   const handleChangeDiscountPercent = useCallback(
     (nextDiscountPercent: number) => {
+      if (!ensureCurrentOrderMutable()) return;
       const clamped = Number.isFinite(nextDiscountPercent)
         ? Math.min(100, Math.max(0, nextDiscountPercent))
         : 0;
-      updateCurrentOrder((order) => ({
-        ...order,
-        discountPercent: clamped,
-      }));
+      const prevDisc = currentOrder.discountPercent ?? 0;
+      if (clamped !== prevDisc) {
+        const entry = createOrderAuditEntry({
+          orderNumber: currentOrder.orderNumber,
+          action: 'discount_adjusted',
+          context: {
+            employeeId: activeShift?.employeeId,
+            employeeRole: activeShift?.role,
+            shiftId: activeShift?.id,
+            registerNumber: currentOrder.registerNumber,
+            timestamp: formatTimestampWithSeconds(),
+          },
+          details: `Discount adjusted from ${prevDisc}% to ${clamped}%`,
+        });
+        appendOrderAuditEntries([entry]);
+        updateCurrentOrder((order) => ({
+          ...order,
+          discountPercent: clamped,
+          auditLog: [...(order.auditLog ?? []), entry],
+        }));
+      }
     },
-    [updateCurrentOrder]
+    [
+      activeShift,
+      appendOrderAuditEntries,
+      currentOrder.discountPercent,
+      currentOrder.orderNumber,
+      currentOrder.registerNumber,
+      ensureCurrentOrderMutable,
+      updateCurrentOrder,
+    ]
   );
 
   const handleChangeRegister = useCallback(
     (registerNumber: string) => {
+      if (!ensureCurrentOrderMutable()) return;
       updateCurrentOrder((order) => ({ ...order, registerNumber }));
     },
-    [updateCurrentOrder]
+    [ensureCurrentOrderMutable, updateCurrentOrder]
   );
 
   const handleKeypadPress = useCallback(
     (key: string) => {
+      if (!ensureCurrentOrderMutable()) return;
       updateCurrentOrder((order) => {
+        let nextPaidInput = order.paidInput;
         if (key === 'C') {
-          return { ...order, paidInput: '' };
-        }
-        if (key === 'BACKSPACE') {
-          return { ...order, paidInput: order.paidInput.slice(0, -1) };
-        }
-        if (key === '.') {
+          nextPaidInput = '';
+        } else if (key === 'BACKSPACE') {
+          nextPaidInput = order.paidInput.slice(0, -1);
+        } else if (key === '.') {
           if (activePrecision === 0 || order.paidInput.includes('.')) {
             return order;
           }
-          return {
-            ...order,
-            paidInput: order.paidInput === '' ? '0.' : `${order.paidInput}.`,
-          };
+          nextPaidInput =
+            order.paidInput === '' ? '0.' : `${order.paidInput}.`;
+        } else {
+          // Digit 0-9
+          const candidate =
+            order.paidInput === '0' ? key : `${order.paidInput}${key}`;
+          const decimalParts = candidate.split('.');
+          if (decimalParts[1] && decimalParts[1].length > activePrecision) {
+            return order;
+          }
+          if (decimalParts[0].length > 6) return order;
+          nextPaidInput = candidate;
         }
-        // Digit 0-9
-        const next = order.paidInput === '0' ? key : `${order.paidInput}${key}`;
-        const decimalParts = next.split('.');
-        if (decimalParts[1] && decimalParts[1].length > activePrecision) {
-          return order;
-        }
-        if (decimalParts[0].length > 6) return order;
-        return { ...order, paidInput: next };
+        return {
+          ...order,
+          paidInput: nextPaidInput,
+        };
       });
     },
-    [activePrecision, updateCurrentOrder]
+    [activePrecision, ensureCurrentOrderMutable, updateCurrentOrder]
   );
 
   const handleFillExactAmount = useCallback(() => {
+    if (!ensureCurrentOrderMutable()) return;
     if (totals.total <= 0) return;
     updateCurrentOrder((order) => ({
       ...order,
       paidInput: totals.total.toFixed(activePrecision),
     }));
-  }, [activePrecision, totals.total, updateCurrentOrder]);
+  }, [activePrecision, ensureCurrentOrderMutable, totals.total, updateCurrentOrder]);
 
   // Support physical keyboard numeric input for fast cashier workflow
   useEffect(() => {
@@ -1565,6 +1716,7 @@ export default function App() {
 
   const handleSelectCustomer = useCallback(
     (customer: CustomerProfile | null) => {
+      if (!ensureCurrentOrderMutable()) return;
       updateCurrentOrder((order) => ({
         ...order,
         customerId: customer?.id,
@@ -1577,11 +1729,12 @@ export default function App() {
         showNotice(`Removed customer from Order #${currentOrder.orderNumber}`);
       }
     },
-    [currentOrder.orderNumber, showNotice, updateCurrentOrder]
+    [currentOrder.orderNumber, ensureCurrentOrderMutable, showNotice, updateCurrentOrder]
   );
 
   const handleAddCustomer = useCallback(
     (rawName: string, rawPhone: string): CustomerProfile | null => {
+      if (!ensureCurrentOrderMutable()) return null;
       const name = rawName.trim();
       const phone = rawPhone.trim();
       if (!name && !phone) {
@@ -1619,7 +1772,13 @@ export default function App() {
       showNotice(`Added customer "${created.name}"`);
       return created;
     },
-    [customers, handleSelectCustomer, showNotice, updateCurrentOrder]
+    [
+      customers,
+      ensureCurrentOrderMutable,
+      handleSelectCustomer,
+      showNotice,
+      updateCurrentOrder,
+    ]
   );
 
   const handleLoadOrder = useCallback(
@@ -1637,12 +1796,92 @@ export default function App() {
     [orders, showNotice]
   );
 
+  const buildActorContext = useCallback(
+    (nowDate: Date = new Date()) => ({
+      employeeId: activeShift?.employeeId,
+      employeeRole: activeShift?.role,
+      shiftId: activeShift?.id,
+      branchId: activeShift?.branchId,
+      registerNumber: currentOrder.registerNumber || DEFAULT_REGISTER_NUMBER,
+      currencyCode: activeCurrency.code,
+      nowMs: nowDate.getTime(),
+      timestamp: formatTimestampWithSeconds(nowDate),
+    }),
+    [activeCurrency.code, activeShift, currentOrder.registerNumber]
+  );
+
+  const handleCompleteOrder = useCallback(() => {
+    const nowDate = new Date();
+    const actorCtx = buildActorContext(nowDate);
+    const result = completeOrderWithPayment(currentOrder, totals, actorCtx);
+    appendOrderAuditEntries(result.auditEntries);
+
+    if (!result.ok) {
+      if (result.reason === 'duplicate_payment') {
+        updateCurrentOrder(() => result.order);
+        showNotice(
+          `Duplicate payment blocked: Order #${currentOrder.orderNumber} is already settled.`
+        );
+      } else if (result.reason === 'insufficient_payment') {
+        showNotice(
+          `Collect remaining balance ${formatCurrency(result.balanceDue ?? 0)} before completing Order #${currentOrder.orderNumber}.`
+        );
+      } else if (result.reason === 'empty_order') {
+        showNotice('Add at least one item before completing the order.');
+      } else {
+        showNotice(
+          `Order #${currentOrder.orderNumber} is ${currentOrder.status} and cannot be modified.`
+        );
+      }
+      return false;
+    }
+
+    if (currentOrder.customerId) {
+      recordOrderInCustomerHistory(result.order, actorCtx.timestamp!);
+    }
+    updateCurrentOrder(() => result.order);
+    showNotice(
+      `Order #${currentOrder.orderNumber} paid (${formatCurrency(totals.total)}) & completed`
+    );
+    return true;
+  }, [
+    appendOrderAuditEntries,
+    buildActorContext,
+    currentOrder,
+    recordOrderInCustomerHistory,
+    showNotice,
+    totals,
+    updateCurrentOrder,
+  ]);
+
   const handleNextOrder = useCallback(() => {
     const nowDate = new Date();
     const nowStamp = formatTimestampWithSeconds(nowDate);
-    const nowMs = nowDate.getTime();
-    if (currentOrder.items.length > 0 && currentOrder.customerId) {
-      recordOrderInCustomerHistory(currentOrder, nowStamp);
+    const actorCtx = buildActorContext(nowDate);
+
+    let finalizedCurrentOrder: Order = currentOrder;
+    let noticeMsg: string | null = null;
+
+    if (currentOrder.status === 'open' && currentOrder.items.length > 0) {
+      const transition = completeOrderWithPayment(currentOrder, totals, actorCtx);
+      appendOrderAuditEntries(transition.auditEntries);
+      if (transition.ok) {
+        finalizedCurrentOrder = transition.order;
+        if (currentOrder.customerId) {
+          recordOrderInCustomerHistory(transition.order, nowStamp);
+        }
+      } else {
+        // Prevent unpaid order completion: keep unpaid/partial open ticket parked as 'open'
+        finalizedCurrentOrder = {
+          ...transition.order,
+          paymentStatus: derivePaymentStatus(transition.order, totals),
+        };
+        if (transition.reason === 'insufficient_payment') {
+          noticeMsg = `Order #${currentOrder.orderNumber} has balance due ${formatCurrency(
+            transition.balanceDue ?? 0
+          )} — kept Open`;
+        }
+      }
     }
 
     const maxOrderNum = orders.reduce(
@@ -1654,117 +1893,183 @@ export default function App() {
     const newOrder: Order = {
       orderNumber: nextOrderNumber,
       registerNumber: currentOrder.registerNumber || DEFAULT_REGISTER_NUMBER,
+      branchId: activeShift?.branchId,
+      shiftId: activeShift?.id,
       location: currentOrder.location,
       paymentType: 'Cash',
       items: [],
       paidInput: '',
       taxRatePercent: taxPercent,
       discountPercent: 0,
+      serviceChargePercent: 0,
+      currencyCode: activeCurrency.code,
       employeeId: activeShift?.employeeId,
       employeeRole: activeShift?.role,
       createdAt: nowStamp,
       status: 'open',
+      paymentStatus: 'unpaid',
     };
 
     setOrders((prev) => {
-      const updatedPrev = prev.map((o) =>
-        o.orderNumber === activeOrderNumber && o.items.length > 0
-          ? {
-              ...o,
-              employeeId: activeShift?.employeeId ?? o.employeeId,
-              employeeRole: activeShift?.role ?? o.employeeRole,
-              createdAt: o.status === 'open' ? nowStamp : o.createdAt,
-              completedAt: o.status === 'open' ? nowMs : o.completedAt ?? nowMs,
-              status: 'completed' as const,
-            }
-          : o
-      );
+      const hasCurrent = prev.some((o) => o.orderNumber === activeOrderNumber);
+      const updatedPrev = hasCurrent
+        ? prev.map((o) =>
+            o.orderNumber === activeOrderNumber ? finalizedCurrentOrder : o
+          )
+        : currentOrder.items.length > 0
+        ? [...prev, finalizedCurrentOrder]
+        : prev;
       return [...updatedPrev, newOrder];
     });
     setActiveOrderNumber(nextOrderNumber);
     setSelectedLineId(null);
     setShowPrintModal(false);
-    showNotice(`Started Order #${nextOrderNumber}`);
+    showNotice(
+      noticeMsg
+        ? `${noticeMsg} · Started Order #${nextOrderNumber}`
+        : `Started Order #${nextOrderNumber}`
+    );
   }, [
+    activeCurrency.code,
     activeOrderNumber,
     activeShift,
+    appendOrderAuditEntries,
+    buildActorContext,
     currentOrder,
     orders,
     recordOrderInCustomerHistory,
     showNotice,
     taxPercent,
+    totals,
   ]);
 
-  const handleVoidOrder = useCallback(() => {
-    if (currentOrder.status !== 'open') {
-      showNotice(
-        `Order #${currentOrder.orderNumber} is already completed and cannot be voided.`
-      );
-      return;
-    }
-
-    if (printTimerRef.current !== null) {
-      window.clearTimeout(printTimerRef.current);
-      printTimerRef.current = null;
-    }
-
-    const voidedOrderNumber = currentOrder.orderNumber;
-    const remainingOrders = orders.filter(
-      (o) => o.orderNumber !== voidedOrderNumber
-    );
-    const remainingOpenOrders = remainingOrders
-      .filter((o) => o.status === 'open')
-      .sort((a, b) => b.orderNumber - a.orderNumber);
-
-    setShowPrintModal(false);
-    setIsPrintingReceipt(false);
-
-    if (remainingOpenOrders.length > 0) {
-      const nextActive = remainingOpenOrders[0];
-      setOrders(remainingOrders);
-      setActiveOrderNumber(nextActive.orderNumber);
-      const lastLine = nextActive.items[nextActive.items.length - 1] ?? null;
-      setSelectedLineId(lastLine ? lastLine.id : null);
-      if (lastLine) {
-        setActiveCategory(lastLine.category);
+  const handleVoidOrder = useCallback(
+    (reason?: string) => {
+      if (currentOrder.status !== 'open') {
+        showNotice(
+          `Order #${currentOrder.orderNumber} is ${currentOrder.status} and cannot be voided.`
+        );
+        return;
       }
-      showNotice(
-        `Order #${voidedOrderNumber} permanently voided · Active: Order #${nextActive.orderNumber}`
+
+      if (printTimerRef.current !== null) {
+        window.clearTimeout(printTimerRef.current);
+        printTimerRef.current = null;
+      }
+
+      const voidedOrderNumber = currentOrder.orderNumber;
+      const actorCtx = buildActorContext(new Date());
+      const transition = voidOrCancelOrder(currentOrder, {
+        reason,
+        context: actorCtx,
+      });
+      appendOrderAuditEntries(transition.auditEntries);
+
+      const updatedOrders = orders.some(
+        (o) => o.orderNumber === voidedOrderNumber
+      )
+        ? orders.map((o) =>
+            o.orderNumber === voidedOrderNumber ? transition.order : o
+          )
+        : [...orders, transition.order];
+
+      const remainingOpenOrders = updatedOrders
+        .filter((o) => o.status === 'open')
+        .sort((a, b) => b.orderNumber - a.orderNumber);
+
+      setShowPrintModal(false);
+      setIsPrintingReceipt(false);
+
+      if (remainingOpenOrders.length > 0) {
+        const nextActive = remainingOpenOrders[0];
+        setOrders(updatedOrders);
+        setActiveOrderNumber(nextActive.orderNumber);
+        const lastLine = nextActive.items[nextActive.items.length - 1] ?? null;
+        setSelectedLineId(lastLine ? lastLine.id : null);
+        if (lastLine) {
+          setActiveCategory(lastLine.category);
+        }
+        showNotice(
+          `Order #${voidedOrderNumber} ${transition.order.status} (audit logged) · Active: Order #${nextActive.orderNumber}`
+        );
+        return;
+      }
+
+      const maxOrderNum = updatedOrders.reduce(
+        (max, o) => Math.max(max, o.orderNumber),
+        voidedOrderNumber
       );
-      return;
-    }
+      const freshOrderNumber = maxOrderNum + 1;
+      const freshOrder: Order = {
+        orderNumber: freshOrderNumber,
+        registerNumber: currentOrder.registerNumber || DEFAULT_REGISTER_NUMBER,
+        branchId: activeShift?.branchId,
+        shiftId: activeShift?.id,
+        location: currentOrder.location,
+        paymentType: 'Cash',
+        items: [],
+        paidInput: '',
+        taxRatePercent: taxPercent,
+        discountPercent: 0,
+        serviceChargePercent: 0,
+        currencyCode: activeCurrency.code,
+        employeeId: activeShift?.employeeId,
+        employeeRole: activeShift?.role,
+        createdAt: formatTimestampWithSeconds(),
+        status: 'open',
+        paymentStatus: 'unpaid',
+      };
 
-    const maxOrderNum = remainingOrders.reduce(
-      (max, o) => Math.max(max, o.orderNumber),
-      voidedOrderNumber
-    );
-    const freshOrderNumber = maxOrderNum + 1;
-    const freshOrder: Order = {
-      orderNumber: freshOrderNumber,
-      registerNumber: currentOrder.registerNumber || DEFAULT_REGISTER_NUMBER,
-      location: currentOrder.location,
-      paymentType: 'Cash',
-      items: [],
-      paidInput: '',
-      taxRatePercent: taxPercent,
-      discountPercent: 0,
-      createdAt: formatTimestampWithSeconds(),
-      status: 'open',
-    };
+      setOrders([...updatedOrders, freshOrder]);
+      setActiveOrderNumber(freshOrderNumber);
+      setSelectedLineId(null);
+      showNotice(`Order #${voidedOrderNumber} ${transition.order.status} (audit logged)`);
+    },
+    [
+      activeCurrency.code,
+      activeShift,
+      appendOrderAuditEntries,
+      buildActorContext,
+      currentOrder,
+      orders,
+      showNotice,
+      taxPercent,
+    ]
+  );
 
-    setOrders([...remainingOrders, freshOrder]);
-    setActiveOrderNumber(freshOrderNumber);
-    setSelectedLineId(null);
-    showNotice(`Order #${voidedOrderNumber} permanently voided`);
-  }, [
-    currentOrder.location,
-    currentOrder.orderNumber,
-    currentOrder.registerNumber,
-    currentOrder.status,
-    orders,
-    showNotice,
-    taxPercent,
-  ]);
+  const handleRefundOrder = useCallback(
+    (reason: string) => {
+      const actorCtx = buildActorContext(new Date());
+      const transition = refundCompletedOrder(currentOrder, totals, {
+        reason,
+        context: actorCtx,
+      });
+      if (!transition.ok) {
+        if (transition.reason === 'missing_reason') {
+          showNotice('Enter a refund reason before issuing a refund.');
+        } else {
+          showNotice(
+            `Order #${currentOrder.orderNumber} cannot be refunded (${transition.reason}).`
+          );
+        }
+        return false;
+      }
+      appendOrderAuditEntries(transition.auditEntries);
+      updateCurrentOrder(() => transition.order);
+      showNotice(
+        `Refunded Order #${currentOrder.orderNumber} (${formatCurrency(totals.total)}) · Audit logged`
+      );
+      return true;
+    },
+    [
+      appendOrderAuditEntries,
+      buildActorContext,
+      currentOrder,
+      showNotice,
+      totals,
+      updateCurrentOrder,
+    ]
+  );
 
   const handlePrintOrder = useCallback(() => {
     if (currentOrder.items.length === 0) {
@@ -1772,27 +2077,13 @@ export default function App() {
       return;
     }
     const nowDate = new Date();
-    const printStamp = formatTimestampWithSeconds(nowDate);
-    const nowMs = nowDate.getTime();
-    setLiveTimestamp(printStamp);
-    const isNowCompleted = totals.paid >= totals.total;
-    if (isNowCompleted && currentOrder.customerId) {
-      recordOrderInCustomerHistory(currentOrder, printStamp);
-    }
-    updateCurrentOrder((order) => ({
-      ...order,
-      employeeId: activeShift?.employeeId ?? order.employeeId,
-      employeeRole: activeShift?.role ?? order.employeeRole,
-      createdAt: order.status === 'open' ? printStamp : order.createdAt,
-      completedAt:
-        isNowCompleted
-          ? order.status === 'open'
-            ? nowMs
-            : order.completedAt ?? nowMs
-          : order.completedAt,
-      printedAt: printStamp,
-      status: isNowCompleted ? 'completed' : order.status,
-    }));
+    const actorCtx = buildActorContext(nowDate);
+    setLiveTimestamp(actorCtx.timestamp!);
+
+    // Receipt printing strictly logs print timestamp & audit entry; never alters payment/order status
+    const printResult = recordReceiptPrint(currentOrder, actorCtx);
+    appendOrderAuditEntries(printResult.auditEntries);
+    updateCurrentOrder(() => printResult.order);
 
     playPrintReceiptSound();
     setIsPrintingReceipt(true);
@@ -1807,86 +2098,39 @@ export default function App() {
       printTimerRef.current = null;
     }, 680);
   }, [
-    activeShift,
+    appendOrderAuditEntries,
+    buildActorContext,
     currentOrder,
-    recordOrderInCustomerHistory,
     showNotice,
-    totals.paid,
-    totals.total,
     updateCurrentOrder,
   ]);
 
   const handleConfirmBrowserPrint = useCallback(() => {
     const nowDate = new Date();
-    const exactPrintStamp = formatTimestampWithSeconds(nowDate);
-    const nowMs = nowDate.getTime();
+    const actorCtx = buildActorContext(nowDate);
     const printedOrderNumber = currentOrder.orderNumber;
-    setLiveTimestamp(exactPrintStamp);
-    if (currentOrder.customerId && currentOrder.items.length > 0) {
-      recordOrderInCustomerHistory(currentOrder, exactPrintStamp);
-    }
-    updateCurrentOrder((order) => ({
-      ...order,
-      employeeId: activeShift?.employeeId ?? order.employeeId,
-      employeeRole: activeShift?.role ?? order.employeeRole,
-      createdAt: order.status === 'open' ? exactPrintStamp : order.createdAt,
-      completedAt:
-        order.status === 'open' ? nowMs : order.completedAt ?? nowMs,
-      printedAt: exactPrintStamp,
-      status: 'completed',
-    }));
+    setLiveTimestamp(actorCtx.timestamp!);
+
+    // Receipt printing NEVER mutates paymentStatus or marks unpaid orders completed
+    const printResult = recordReceiptPrint(currentOrder, actorCtx);
+    appendOrderAuditEntries(printResult.auditEntries);
+    updateCurrentOrder(() => printResult.order);
     playPrintReceiptSound();
 
-    let closed = false;
-    const finalizeAndCloseReceipt = () => {
-      if (closed) return;
-      closed = true;
-      window.removeEventListener('afterprint', finalizeAndCloseReceipt);
+    const handleAfterPrint = () => {
       setShowPrintModal(false);
-
-      // Automatically close the printed receipt and advance to a fresh next order
-      const maxOrderNum = orders.reduce(
-        (max, o) => Math.max(max, o.orderNumber),
-        printedOrderNumber
-      );
-      const nextOrderNumber = maxOrderNum + 1;
-      const freshOrder: Order = {
-        orderNumber: nextOrderNumber,
-        registerNumber: currentOrder.registerNumber || DEFAULT_REGISTER_NUMBER,
-        location: currentOrder.location,
-        paymentType: 'Cash',
-        items: [],
-        paidInput: '',
-        taxRatePercent: taxPercent,
-        discountPercent: 0,
-        employeeId: activeShift?.employeeId,
-        employeeRole: activeShift?.role,
-        createdAt: formatTimestampWithSeconds(),
-        status: 'open',
-      };
-
-      setOrders((prev) =>
-        prev.some((o) => o.orderNumber === nextOrderNumber)
-          ? prev
-          : [...prev, freshOrder]
-      );
-      setActiveOrderNumber(nextOrderNumber);
-      setSelectedLineId(null);
-      showNotice(`Order #${printedOrderNumber} printed & closed`);
+      showNotice(`Receipt printed for Order #${printedOrderNumber}`);
     };
 
-    window.addEventListener('afterprint', finalizeAndCloseReceipt, { once: true });
+    window.addEventListener('afterprint', handleAfterPrint, { once: true });
     window.requestAnimationFrame(() => {
       window.print();
-      window.setTimeout(finalizeAndCloseReceipt, 250);
     });
   }, [
-    activeShift,
+    appendOrderAuditEntries,
+    buildActorContext,
     currentOrder,
-    orders,
-    recordOrderInCustomerHistory,
     showNotice,
-    taxPercent,
     updateCurrentOrder,
   ]);
 
@@ -2390,6 +2634,7 @@ export default function App() {
               allOrders={orders}
               customers={customers}
               taxPercent={effectiveTaxPercent}
+              isLocked={currentOrderLocked}
               onChangeTaxPercent={handleChangeTaxPercent}
               onChangeDiscountPercent={handleChangeDiscountPercent}
               onLoadOrder={handleLoadOrder}
@@ -2400,9 +2645,11 @@ export default function App() {
               onChangePaymentType={handleChangePaymentType}
               onKeypadPress={handleKeypadPress}
               onFillExactAmount={handleFillExactAmount}
+              onCompleteOrder={handleCompleteOrder}
               onPrintOrder={handlePrintOrder}
               onNextOrder={handleNextOrder}
               onVoidOrder={handleVoidOrder}
+              onRefundOrder={handleRefundOrder}
             />
           </div>
         </main>
@@ -2506,7 +2753,9 @@ export default function App() {
           totals={totals}
           liveTimestamp={liveTimestamp}
           brand={brandSettings}
-          onChangePaymentType={handleChangePaymentType}
+          onChangePaymentType={
+            currentOrderLocked ? undefined : handleChangePaymentType
+          }
           onClose={() => setShowPrintModal(false)}
           onConfirmPrint={handleConfirmBrowserPrint}
           onStartNextOrder={handleNextOrder}

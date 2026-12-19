@@ -19,6 +19,7 @@ import {
   getPaymentReferenceCode,
 } from '../data/menuData';
 import { BrandSettings, Order, OrderTotals, PaymentType } from '../types/pos';
+import { derivePaymentStatus } from '../domain/orders';
 import { ThermalReceipt } from './ThermalReceipt';
 
 interface PrintReceiptModalProps {
@@ -56,7 +57,8 @@ export function PrintReceiptModal({
   onConfirmPrint,
   onStartNextOrder,
 }: PrintReceiptModalProps) {
-  const isPaidInFull = totals.total > 0 && totals.paid >= totals.total;
+  const paymentStatus = derivePaymentStatus(order, totals);
+  const isPaidInFull = paymentStatus === 'paid';
   const paymentModeWithCode = formatPaymentModeWithCode(order.paymentType);
   const paymentRefCode = getPaymentReferenceCode(order);
 
@@ -82,9 +84,15 @@ export function PrintReceiptModal({
             </h2>
             <p className="text-[12px] text-[#6d4c35] mt-0.5 truncate">
               {order.location} · {paymentModeWithCode} ·{' '}
-              {isPaidInFull
+              {order.status === 'refunded'
+                ? 'Refunded'
+                : order.status === 'voided' || order.status === 'cancelled'
+                ? order.status.toUpperCase()
+                : isPaidInFull
                 ? `Paid (${formatCurrency(totals.change)} change)`
-                : `Balance due ${formatCurrency(Math.abs(totals.change))}`}
+                : `Unpaid / ${paymentStatus} (Due ${formatCurrency(
+                    totals.balanceDue ?? Math.max(0, totals.total - totals.paid)
+                  )})`}
             </p>
           </div>
           <button

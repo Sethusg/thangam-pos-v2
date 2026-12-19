@@ -86,10 +86,63 @@ export interface OrderLineItem {
   addIns: OrderLineAddIn[];
 }
 
+export type OrderStatus = 'open' | 'completed' | 'voided' | 'cancelled' | 'refunded';
+
+export type PaymentStatus = 'unpaid' | 'partial' | 'paid' | 'refunded';
+
+export type OrderAuditAction =
+  | 'created'
+  | 'payment_recorded'
+  | 'duplicate_payment_blocked'
+  | 'completed'
+  | 'printed'
+  | 'discount_adjusted'
+  | 'tax_adjusted'
+  | 'voided'
+  | 'cancelled'
+  | 'refunded';
+
+export interface OrderAuditEntry {
+  id: string;
+  orderNumber: number;
+  action: OrderAuditAction;
+  timestamp: string;
+  timestampMs: number;
+  actorEmployeeId?: string;
+  actorRole?: StaffRole;
+  branchId?: string;
+  registerNumber?: string;
+  shiftId?: string;
+  previousStatus?: OrderStatus;
+  nextStatus?: OrderStatus;
+  amountDelta?: number;
+  reason?: string;
+  details?: string;
+}
+
+export interface PaymentTransaction {
+  id: string;
+  idempotencyKey: string;
+  orderNumber: number;
+  paymentType: PaymentType;
+  amount: number;
+  tendered: number;
+  change: number;
+  currencyCode?: string;
+  processedAt: number;
+  processedBy?: string;
+  shiftId?: string;
+  branchId?: string;
+  registerNumber?: string;
+  status: 'captured' | 'refunded';
+}
+
 export interface Order {
   orderNumber: number;
   registerNumber: string;
   branchId?: string;
+  shiftId?: string;
+  eodReportId?: string;
   location: OrderLocation;
   paymentType: PaymentType;
   items: OrderLineItem[];
@@ -106,7 +159,18 @@ export interface Order {
   createdAt: string;
   completedAt?: number;
   printedAt?: string;
-  status: 'open' | 'completed';
+  lockedAt?: number;
+  status: OrderStatus;
+  paymentStatus?: PaymentStatus;
+  paymentTransactions?: PaymentTransaction[];
+  voidReason?: string;
+  voidedAt?: number;
+  voidedBy?: string;
+  refundReason?: string;
+  refundedAt?: number;
+  refundedBy?: string;
+  refundedAmount?: number;
+  auditLog?: OrderAuditEntry[];
 }
 
 export interface OrderTotals {
@@ -132,6 +196,9 @@ export interface OrderTotals {
 export type StaffRole = 'staff' | 'manager' | 'admin';
 
 export interface ActiveShift {
+  id?: string;
+  branchId?: string;
+  registerNumber?: string;
   employeeId: string;
   role: StaffRole;
   clockInAt: number;
@@ -140,6 +207,8 @@ export interface ActiveShift {
 
 export interface CompletedShift {
   id: string;
+  branchId?: string;
+  registerNumber?: string;
   employeeId: string;
   role?: StaffRole;
   clockInAt: number;
@@ -147,6 +216,7 @@ export interface CompletedShift {
   durationMs: number;
   openingFloat?: number;
   eodClosed?: boolean;
+  eodReportId?: string;
 }
 
 export interface DenominationEntry {
@@ -160,9 +230,12 @@ export interface DenominationEntry {
 
 export interface EodReport {
   id: string;
+  branchId?: string;
+  shiftId?: string;
   employeeId: string;
   role?: StaffRole;
   registerNumber: string;
+  currencyCode?: string;
   checkInAt: number;
   checkOutAt: number;
   durationMs: number;

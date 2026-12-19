@@ -2,14 +2,17 @@ import React, { useState } from 'react';
 import {
   ArrowRightCircle,
   Banknote,
+  CheckCircle2,
   ChevronDown,
   ChevronUp,
   CreditCard,
   FileText,
   Gift,
   History,
+  Lock,
   Printer,
   QrCode,
+  RotateCcw,
   Search,
   Smartphone,
   Trash2,
@@ -29,6 +32,7 @@ import {
   OrderTotals,
   PaymentType,
 } from '../types/pos';
+import { derivePaymentStatus } from '../domain/orders';
 import { DiningInIcon, TakeAwayIcon } from './PosIcons';
 
 interface OrderSummaryPanelProps {
@@ -37,6 +41,7 @@ interface OrderSummaryPanelProps {
   allOrders: Order[];
   customers: CustomerProfile[];
   taxPercent: number;
+  isLocked?: boolean;
   onChangeTaxPercent: (taxPercent: number) => void;
   onChangeDiscountPercent: (discountPercent: number) => void;
   onLoadOrder: (orderNumber: number) => void;
@@ -47,9 +52,11 @@ interface OrderSummaryPanelProps {
   onChangePaymentType: (paymentType: PaymentType) => void;
   onKeypadPress: (key: string) => void;
   onFillExactAmount: () => void;
+  onCompleteOrder?: () => void;
   onPrintOrder: () => void;
   onNextOrder: () => void;
-  onVoidOrder: () => void;
+  onVoidOrder: (reason?: string) => void;
+  onRefundOrder?: (reason: string) => boolean;
 }
 
 export function OrderSummaryPanel({
@@ -58,6 +65,7 @@ export function OrderSummaryPanel({
   allOrders,
   customers,
   taxPercent,
+  isLocked = order.status !== 'open',
   onChangeTaxPercent,
   onChangeDiscountPercent,
   onLoadOrder,
@@ -68,9 +76,11 @@ export function OrderSummaryPanel({
   onChangePaymentType,
   onKeypadPress,
   onFillExactAmount,
+  onCompleteOrder,
   onPrintOrder,
   onNextOrder,
   onVoidOrder,
+  onRefundOrder,
 }: OrderSummaryPanelProps) {
   const [searchValue, setSearchValue] = useState('');
   const [showOrderDropdown, setShowOrderDropdown] = useState(false);
@@ -90,10 +100,18 @@ export function OrderSummaryPanel({
   const [confirmingVoidOrderNumber, setConfirmingVoidOrderNumber] = useState<
     number | null
   >(null);
+  const [voidReason, setVoidReason] = useState('');
+  const [confirmingRefundOrderNumber, setConfirmingRefundOrderNumber] =
+    useState<number | null>(null);
+  const [refundReason, setRefundReason] = useState('');
 
-  const isOpenOrder = order.status === 'open';
+  const isOpenOrder = order.status === 'open' && !isLocked;
+  const paymentStatus = derivePaymentStatus(order, totals);
   const isConfirmingVoid =
     isOpenOrder && confirmingVoidOrderNumber === order.orderNumber;
+  const isConfirmingRefund =
+    order.status === 'completed' &&
+    confirmingRefundOrderNumber === order.orderNumber;
 
   const selectedCustomer = order.customerId
     ? customers.find((c) => c.id === order.customerId) ?? null
@@ -217,9 +235,10 @@ export function OrderSummaryPanel({
             <input
               id="register-number-input"
               type="text"
+              disabled={!isOpenOrder}
               value={order.registerNumber}
               onChange={(e) => onChangeRegister(e.target.value.slice(0, 10))}
-              className="w-full px-2 py-1 text-[12px] font-mono tabular-nums text-[#2b180e] bg-[#fbf7f1] focus:outline-none focus:bg-white"
+              className="w-full px-2 py-1 text-[12px] font-mono tabular-nums text-[#2b180e] bg-[#fbf7f1] focus:outline-none focus:bg-white disabled:opacity-70"
             />
           </div>
         </form>
@@ -260,8 +279,11 @@ export function OrderSummaryPanel({
                       : 'hover:bg-[#faf4ec] text-[#3a2113]'
                   }`}
                 >
-                  <span className="font-mono tabular-nums">
-                    Order #{saved.orderNumber}
+                  <span className="font-mono tabular-nums flex items-center gap-1.5">
+                    <span>Order #{saved.orderNumber}</span>
+                    <span className="text-[9.5px] uppercase px-1 py-0.2 rounded bg-[#efe4d6] text-[#5c3a25]">
+                      {saved.status}
+                    </span>
                   </span>
                   <span className="font-mono tabular-nums text-[#6d4c35]">
                     {formatCurrency(savedTotals.total)}
@@ -286,19 +308,20 @@ export function OrderSummaryPanel({
             </label>
             <button
               type="button"
+              disabled={!isOpenOrder}
               onClick={() => {
                 setShowAddCustomerForm((prev) => !prev);
                 setShowCustomerDropdown(false);
               }}
-              title="Add new customer"
-              className="inline-flex items-center gap-0.5 text-[10.5px] font-bold text-[#5c3620] hover:text-[#2b180e] cursor-pointer"
+              title={isOpenOrder ? 'Add new customer' : 'Order is locked'}
+              className="inline-flex items-center gap-0.5 text-[10.5px] font-bold text-[#5c3620] hover:text-[#2b180e] disabled:opacity-45 disabled:cursor-not-allowed cursor-pointer"
             >
               <UserPlus className="w-3 h-3" />
               <span>{showAddCustomerForm ? 'Close' : 'New'}</span>
             </button>
           </div>
 
-          {showAddCustomerForm ? (
+          {showAddCustomerForm && isOpenOrder ? (
             <form
               onSubmit={handleQuickAddCustomer}
               className="p-2 space-y-1.5 bg-[#fdfaf5]"
@@ -331,13 +354,14 @@ export function OrderSummaryPanel({
               <input
                 id="customer-quick-search"
                 type="text"
+                disabled={!isOpenOrder}
                 value={customerQuery}
                 placeholder={
                   selectedCustomer
                     ? selectedCustomer.name
                     : order.customerName || 'Name or phone...'
                 }
-                onFocus={() => setShowCustomerDropdown(true)}
+                onFocus={() => isOpenOrder && setShowCustomerDropdown(true)}
                 onBlur={() =>
                   setTimeout(() => setShowCustomerDropdown(false), 180)
                 }
@@ -345,9 +369,9 @@ export function OrderSummaryPanel({
                   setCustomerQuery(e.target.value);
                   setShowCustomerDropdown(true);
                 }}
-                className="w-full px-2 py-1 text-[11.5px] text-[#2b180e] placeholder:text-[#7c614c] bg-transparent focus:outline-none focus:bg-[#fffaf2]"
+                className="w-full px-2 py-1 text-[11.5px] text-[#2b180e] placeholder:text-[#7c614c] bg-transparent focus:outline-none focus:bg-[#fffaf2] disabled:bg-[#f7efe4] disabled:cursor-not-allowed"
               />
-              {(selectedCustomer || order.customerName) && (
+              {isOpenOrder && (selectedCustomer || order.customerName) && (
                 <button
                   type="button"
                   title="Detach customer from order"
@@ -513,9 +537,33 @@ export function OrderSummaryPanel({
 
       {/* ORDER SUMMARY Table */}
       <div>
-        <h2 className="text-center text-[11.5px] font-bold tracking-[0.06em] text-[#5c3a25] mb-1">
-          ORDER SUMMARY
-        </h2>
+        <div className="flex items-center justify-between gap-1 mb-1">
+          <h2 className="text-[11.5px] font-bold tracking-[0.06em] text-[#5c3a25]">
+            ORDER SUMMARY
+          </h2>
+          <span
+            className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[9.5px] font-bold uppercase tracking-wider ${
+              order.status === 'completed'
+                ? 'bg-[#e6f3e6] text-[#1f572d] border border-[#b6d7b4]'
+                : order.status === 'voided' || order.status === 'cancelled'
+                ? 'bg-[#fceae6] text-[#8a241b] border border-[#d8a298]'
+                : order.status === 'refunded'
+                ? 'bg-[#f4eaf8] text-[#5e2a78] border border-[#cdb4dc]'
+                : paymentStatus === 'paid'
+                ? 'bg-[#e6f3e6] text-[#1f572d] border border-[#b6d7b4]'
+                : paymentStatus === 'partial'
+                ? 'bg-[#fcf3dc] text-[#7a4b10] border border-[#dfc185]'
+                : 'bg-[#efe4d6] text-[#5c3a25] border border-[#ccb49a]'
+            }`}
+          >
+            {!isOpenOrder && <Lock className="w-2.5 h-2.5 shrink-0" />}
+            <span>
+              {order.status === 'open'
+                ? `OPEN · ${paymentStatus}`
+                : order.status}
+            </span>
+          </span>
+        </div>
         <div className="border border-[#7b5d47] bg-[#fbf7f1] text-[12px]">
           <div className="grid grid-cols-[1.05fr_1fr] border-b border-[#c5ad96]">
             <div className="px-2 py-1 text-right font-medium text-[#4a301f] bg-[#f5ece0] border-r border-[#c5ad96]">
@@ -545,6 +593,7 @@ export function OrderSummaryPanel({
                   id="order-discount-input"
                   type="text"
                   inputMode="decimal"
+                  disabled={!isOpenOrder}
                   aria-label="Order discount percentage"
                   value={displayedDiscountValue}
                   onFocus={() => {
@@ -573,7 +622,7 @@ export function OrderSummaryPanel({
                       onChangeDiscountPercent(0);
                     }
                   }}
-                  className="w-[34px] text-right font-mono text-[11px] tabular-nums text-[#2b180e] bg-transparent focus:outline-none"
+                  className="w-[34px] text-right font-mono text-[11px] tabular-nums text-[#2b180e] bg-transparent focus:outline-none disabled:opacity-60"
                 />
                 <span className="text-[10.5px] font-mono text-[#6f4f38]">%</span>
               </div>
@@ -612,6 +661,7 @@ export function OrderSummaryPanel({
                   id="sales-tax-input"
                   type="text"
                   inputMode="decimal"
+                  disabled={!isOpenOrder}
                   aria-label="Sales tax percentage"
                   value={displayedTaxValue}
                   onFocus={() => {
@@ -638,7 +688,7 @@ export function OrderSummaryPanel({
                       onChangeTaxPercent(0);
                     }
                   }}
-                  className="w-[34px] text-right font-mono text-[11px] tabular-nums text-[#2b180e] bg-transparent focus:outline-none"
+                  className="w-[34px] text-right font-mono text-[11px] tabular-nums text-[#2b180e] bg-transparent focus:outline-none disabled:opacity-60"
                 />
                 <span className="text-[10.5px] font-mono text-[#6f4f38]">%</span>
               </div>
@@ -650,9 +700,14 @@ export function OrderSummaryPanel({
 
           <button
             type="button"
+            disabled={!isOpenOrder}
             onClick={onFillExactAmount}
-            title="Tap to tender exact order total"
-            className="w-full grid grid-cols-[1.05fr_1fr] border-b border-[#c5ad96] hover:bg-[#f4e6d6] transition-colors text-left"
+            title={
+              isOpenOrder
+                ? 'Tap to tender exact order total'
+                : 'Order is locked'
+            }
+            className="w-full grid grid-cols-[1.05fr_1fr] border-b border-[#c5ad96] hover:bg-[#f4e6d6] disabled:hover:bg-transparent transition-colors text-left"
           >
             <div className="px-2 py-1 text-right font-semibold text-[#3d2415] bg-[#f5ece0] border-r border-[#c5ad96]">
               Order Total
@@ -704,8 +759,9 @@ export function OrderSummaryPanel({
         {/* Dining In / Take Away */}
         <button
           type="button"
+          disabled={!isOpenOrder}
           onClick={() => onChangeLocation('Dining In')}
-          className={`w-full h-10 px-3 rounded-lg flex items-center justify-center gap-2 text-[13px] font-bold tracking-[0.04em] text-[#442818] cursor-pointer ${
+          className={`w-full h-10 px-3 rounded-lg flex items-center justify-center gap-2 text-[13px] font-bold tracking-[0.04em] text-[#442818] disabled:opacity-60 disabled:cursor-not-allowed cursor-pointer ${
             order.location === 'Dining In' ? 'pos-tile-active' : 'pos-tile'
           }`}
         >
@@ -715,8 +771,9 @@ export function OrderSummaryPanel({
 
         <button
           type="button"
+          disabled={!isOpenOrder}
           onClick={() => onChangeLocation('Take Away')}
-          className={`w-full h-10 px-3 rounded-lg flex items-center justify-center gap-2 text-[13px] font-bold tracking-[0.04em] text-[#442818] cursor-pointer ${
+          className={`w-full h-10 px-3 rounded-lg flex items-center justify-center gap-2 text-[13px] font-bold tracking-[0.04em] text-[#442818] disabled:opacity-60 disabled:cursor-not-allowed cursor-pointer ${
             order.location === 'Take Away' ? 'pos-tile-active' : 'pos-tile'
           }`}
         >
@@ -741,11 +798,12 @@ export function OrderSummaryPanel({
               <button
                 key={id}
                 type="button"
-                title={label}
+                disabled={!isOpenOrder}
+                title={isOpenOrder ? label : `${label} (order locked)`}
                 aria-label={`Pay by ${label}`}
                 aria-pressed={active}
                 onClick={() => onChangePaymentType(id)}
-                className={`h-11 rounded-lg flex flex-col items-center justify-center gap-0.5 text-[#4c2e1c] cursor-pointer px-1 ${
+                className={`h-11 rounded-lg flex flex-col items-center justify-center gap-0.5 text-[#4c2e1c] disabled:opacity-60 disabled:cursor-not-allowed cursor-pointer px-1 ${
                   active ? 'pos-tile-active' : 'pos-tile'
                 }`}
               >
@@ -764,9 +822,10 @@ export function OrderSummaryPanel({
             <button
               key={key}
               type="button"
+              disabled={!isOpenOrder}
               onClick={() => onKeypadPress(key)}
               aria-label={key === 'C' ? 'Clear payment' : `Digit ${key}`}
-              className={`h-11 rounded-lg font-sans font-bold text-[19px] tabular-nums flex items-center justify-center cursor-pointer ${
+              className={`h-11 rounded-lg font-sans font-bold text-[19px] tabular-nums flex items-center justify-center disabled:opacity-60 disabled:cursor-not-allowed cursor-pointer ${
                 key === 'C'
                   ? 'pos-tile text-[#752e1e]'
                   : 'pos-tile text-[#442717]'
@@ -777,8 +836,27 @@ export function OrderSummaryPanel({
           ))}
         </div>
 
-        {/* Print Order & Next Order Actions */}
+        {/* Print Order, Complete Payment, Next Order, Void / Refund Actions */}
         <div className="flex flex-col gap-1.5 pt-1">
+          {isOpenOrder && order.items.length > 0 && onCompleteOrder && (
+            <button
+              type="button"
+              onClick={onCompleteOrder}
+              className={`w-full h-10 px-3 rounded-lg flex items-center justify-center gap-2 text-[12.5px] font-bold tracking-[0.04em] transition-colors cursor-pointer ${
+                totals.isPaidInFull
+                  ? 'bg-[#4a2b1a] hover:bg-[#3a2113] text-[#fdf6ee]'
+                  : 'pos-tile text-[#6e2d1f]'
+              }`}
+            >
+              <CheckCircle2 className="w-4 h-4 shrink-0" strokeWidth={2.3} />
+              <span className="whitespace-nowrap">
+                {totals.isPaidInFull
+                  ? 'COMPLETE ORDER'
+                  : `DUE ${formatCurrency(totals.balanceDue ?? Math.max(0, totals.total - totals.paid))}`}
+              </span>
+            </button>
+          )}
+
           <button
             type="button"
             onClick={onPrintOrder}
@@ -800,17 +878,78 @@ export function OrderSummaryPanel({
             <span className="whitespace-nowrap">NEXT ORDER</span>
           </button>
 
+          {order.status === 'completed' && onRefundOrder && (
+            isConfirmingRefund ? (
+              <div className="rounded-lg border border-[#a882b8] bg-[#f8f2fb] p-2 flex flex-col gap-1.5">
+                <div className="text-center text-[11.5px] font-bold text-[#52246a] font-mono tabular-nums">
+                  Refund Order #{order.orderNumber} ({formatCurrency(totals.total)})
+                </div>
+                <input
+                  type="text"
+                  value={refundReason}
+                  onChange={(e) => setRefundReason(e.target.value.slice(0, 80))}
+                  placeholder="Refund reason (required)"
+                  aria-label="Refund reason"
+                  className="w-full px-2 py-1 rounded border border-[#c3a3d1] bg-white text-[11px] text-[#2b180e] focus:outline-none"
+                />
+                <div className="grid grid-cols-2 gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const ok = onRefundOrder(refundReason);
+                      if (ok) {
+                        setConfirmingRefundOrderNumber(null);
+                        setRefundReason('');
+                      }
+                    }}
+                    className="h-8 rounded-md bg-[#642882] hover:bg-[#4e1d66] text-white text-[11.5px] font-bold cursor-pointer"
+                  >
+                    Confirm Refund
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setConfirmingRefundOrderNumber(null);
+                      setRefundReason('');
+                    }}
+                    className="pos-tile h-8 rounded-md text-[11.5px] font-bold text-[#442818] cursor-pointer"
+                  >
+                    Cancel
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <button
+                type="button"
+                onClick={() => setConfirmingRefundOrderNumber(order.orderNumber)}
+                className="w-full h-10 px-3 rounded-lg border border-[#b496c4] bg-[#f7f0fa] hover:bg-[#efe2f5] text-[#56256e] flex items-center justify-center gap-2 text-[12.5px] font-bold tracking-[0.04em] cursor-pointer"
+              >
+                <RotateCcw className="w-4 h-4 shrink-0" strokeWidth={2.2} />
+                <span className="whitespace-nowrap">REFUND ORDER</span>
+              </button>
+            )
+          )}
+
           {isConfirmingVoid ? (
             <div className="rounded-lg border border-[#b96d60] bg-[#fdf1ee] p-2 flex flex-col gap-1.5">
               <div className="text-center text-[11.5px] font-bold text-[#751f17] font-mono tabular-nums">
                 Void Order #{order.orderNumber}?
               </div>
+              <input
+                type="text"
+                value={voidReason}
+                onChange={(e) => setVoidReason(e.target.value.slice(0, 80))}
+                placeholder="Reason (optional)"
+                aria-label="Void reason"
+                className="w-full px-2 py-1 rounded border border-[#d6a49b] bg-white text-[11px] text-[#2b180e] focus:outline-none"
+              />
               <div className="grid grid-cols-2 gap-1.5">
                 <button
                   type="button"
                   onClick={() => {
                     setConfirmingVoidOrderNumber(null);
-                    onVoidOrder();
+                    onVoidOrder(voidReason);
+                    setVoidReason('');
                   }}
                   className="h-8 rounded-md bg-[#8f241b] hover:bg-[#751b14] text-[#fff8f6] text-[11.5px] font-bold tracking-[0.02em] transition-colors cursor-pointer"
                 >
@@ -818,7 +957,10 @@ export function OrderSummaryPanel({
                 </button>
                 <button
                   type="button"
-                  onClick={() => setConfirmingVoidOrderNumber(null)}
+                  onClick={() => {
+                    setConfirmingVoidOrderNumber(null);
+                    setVoidReason('');
+                  }}
                   className="pos-tile h-8 rounded-md text-[11.5px] font-bold text-[#442818] cursor-pointer"
                 >
                   Cancel
@@ -832,8 +974,8 @@ export function OrderSummaryPanel({
               onClick={() => setConfirmingVoidOrderNumber(order.orderNumber)}
               title={
                 isOpenOrder
-                  ? `Permanently void Order #${order.orderNumber} from active queue`
-                  : 'Completed orders cannot be voided'
+                  ? `Void Order #${order.orderNumber} with audit record`
+                  : `${order.status} orders cannot be voided`
               }
               className={`w-full h-10 px-3 rounded-lg border flex items-center justify-center gap-2 text-[12.5px] font-bold tracking-[0.04em] transition-colors ${
                 isOpenOrder

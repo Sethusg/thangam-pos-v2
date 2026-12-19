@@ -10,6 +10,7 @@ import {
   getPaymentReferenceCode,
 } from '../data/menuData';
 import { BrandSettings, Order, OrderTotals } from '../types/pos';
+import { derivePaymentStatus, isOrderLocked } from '../domain/orders';
 import { FreddersEmblem } from './PosIcons';
 
 interface ThermalReceiptProps {
@@ -73,6 +74,9 @@ export function ThermalReceipt({
   brand = DEFAULT_BRAND_SETTINGS,
 }: ThermalReceiptProps) {
   const showPrintEffect = isPrinting && !printable;
+  const orderLocked = isOrderLocked(order);
+  const canMutateLines = !printable && !orderLocked;
+  const paymentStatus = derivePaymentStatus(order, totals);
   const displayedOrderTime =
     order.status === 'open' && liveTimestamp ? liveTimestamp : order.createdAt;
   const displayedPrintTime =
@@ -131,7 +135,7 @@ export function ThermalReceipt({
       {/* Order & Register Meta + Clear All Action */}
       <div className="flex items-end justify-between gap-2 pb-1.5">
         <div>
-          {!printable && onClearAll && order.items.length > 0 && (
+          {canMutateLines && onClearAll && order.items.length > 0 && (
             <button
               type="button"
               onClick={onClearAll}
@@ -147,6 +151,11 @@ export function ThermalReceipt({
         <div className="flex flex-col items-end font-mono text-[11.5px] leading-snug text-[#2b1f18] pr-1">
           <div className="font-semibold tabular-nums">
             Order Number {order.orderNumber}
+          </div>
+          <div className="text-[10px] font-bold uppercase tracking-wider text-[#5c3e2a]">
+            {order.status === 'open'
+              ? `OPEN · ${paymentStatus}`
+              : `${order.status} · ${paymentStatus}`}
           </div>
           <div className="tabular-nums text-[#3f3028]">
             Register # {order.registerNumber}
@@ -210,7 +219,7 @@ export function ThermalReceipt({
                       <span className="tabular-nums font-semibold text-[#1f1611]">
                         {formatCurrency(line.unitPrice)}
                       </span>
-                      {!printable && (
+                      {canMutateLines && (
                         <button
                           type="button"
                           onClick={(e) => {
@@ -242,7 +251,7 @@ export function ThermalReceipt({
                             <span className="tabular-nums">
                               {formatCurrency(addIn.price)}
                             </span>
-                            {!printable && (
+                            {canMutateLines && (
                               <button
                                 type="button"
                                 onClick={(e) => {
