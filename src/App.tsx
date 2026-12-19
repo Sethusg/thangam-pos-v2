@@ -45,6 +45,15 @@ import {
   voidOrCancelOrder,
 } from './domain/orders';
 import {
+  DEFAULT_BRANCH_ID,
+  closeShiftEod,
+  isShiftClosed,
+  normalizeBranchId,
+  normalizeRegisterNumber,
+  startShiftRecord,
+  validateShiftTransactionAccess,
+} from './domain/eod';
+import {
   ActiveShift,
   AddInOption,
   BrandAnimationStyle,
@@ -217,6 +226,7 @@ function loadActiveShift(): ActiveShift | null {
       typeof parsed.clockInAt === 'number' &&
       Number.isFinite(parsed.clockInAt)
     ) {
+      if (parsed.status === 'closed') return null;
       const role: StaffRole =
         parsed.role === 'admin' ||
         parsed.role === 'manager' ||
@@ -230,10 +240,19 @@ function loadActiveShift(): ActiveShift | null {
           ? parsed.openingFloat
           : undefined;
       return {
+        id:
+          typeof parsed.id === 'string' && parsed.id.trim()
+            ? parsed.id
+            : `shift-${parsed.clockInAt}`,
+        branchId: normalizeBranchId(parsed.branchId ?? DEFAULT_BRANCH_ID),
+        registerNumber: normalizeRegisterNumber(
+          parsed.registerNumber ?? DEFAULT_REGISTER_NUMBER
+        ),
         employeeId: parsed.employeeId,
         role,
         clockInAt: parsed.clockInAt,
         openingFloat,
+        status: 'open',
       };
     }
   } catch {
@@ -247,7 +266,23 @@ function loadShiftLog(): CompletedShift[] {
     const raw = localStorage.getItem(SHIFT_LOG_KEY);
     if (!raw) return [];
     const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? (parsed as CompletedShift[]) : [];
+    if (!Array.isArray(parsed)) return [];
+    return (parsed as Partial<CompletedShift>[]).map((s, idx) => ({
+      id: typeof s.id === 'string' && s.id ? s.id : `shift-legacy-${idx}`,
+      branchId: normalizeBranchId(s.branchId ?? DEFAULT_BRANCH_ID),
+      registerNumber: normalizeRegisterNumber(
+        s.registerNumber ?? DEFAULT_REGISTER_NUMBER
+      ),
+      employeeId: s.employeeId ?? 'UNKNOWN',
+      role: s.role,
+      clockInAt: typeof s.clockInAt === 'number' ? s.clockInAt : 0,
+      clockOutAt: typeof s.clockOutAt === 'number' ? s.clockOutAt : 0,
+      durationMs: typeof s.durationMs === 'number' ? s.durationMs : 0,
+      openingFloat: s.openingFloat,
+      status: s.status ?? 'closed',
+      eodClosed: s.eodClosed,
+      eodReportId: s.eodReportId,
+    }));
   } catch {
     return [];
   }
@@ -258,7 +293,19 @@ function loadEodReports(): EodReport[] {
     const raw = localStorage.getItem(EOD_REPORTS_KEY);
     if (!raw) return [];
     const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? (parsed as EodReport[]) : [];
+    if (!Array.isArray(parsed)) return [];
+    return (parsed as Partial<EodReport>[]).map((r, idx) => ({
+      ...(r as EodReport),
+      id: typeof r.id === 'string' && r.id ? r.id : `eod-legacy-${idx}`,
+      branchId: normalizeBranchId(r.branchId ?? DEFAULT_BRANCH_ID),
+      shiftId:
+        typeof r.shiftId === 'string' && r.shiftId
+          ? r.shiftId
+          : `shift-legacy-${r.checkOutAt ?? idx}`,
+      registerNumber: normalizeRegisterNumber(
+        r.registerNumber ?? DEFAULT_REGISTER_NUMBER
+      ),
+    }));
   } catch {
     return [];
   }
@@ -696,12 +743,24 @@ export default function App() {
   const currentOrderLocked = isOrderLocked(currentOrder);
 
   const ensureCurrentOrderMutable = useCallback((): boolean => {
-    if (!isOrderLocked(currentOrder)) return true;
-    showNotice(
-      `Order #${currentOrder.orderNumber} is ${currentOrder.status} and locked. Start a Next Order or issue a Refund.`
+    if (isOrderLocked(currentOrder)) {
+      showNotice(
+        `Order #${currentOrder.orderNumber} is ${currentOrder.status} and locked. Start a Next Order or issue a Refund.`
+      );
+      return false;
+    }
+    const shiftGuard = validateShiftTransactionAccess(
+      currentOrder,
+      activeShift,
+      eodReports,
+      shiftLog
     );
-    return false;
-  }, [currentOrder, showNotice]);
+    if (!shiftGuard.ok) {
+      showNotice(shiftGuard.message ?? 'Order cannot be modified in this shift.');
+      return false;
+    }
+    return true;
+  }, [activeShift, currentOrder, eodReports, shiftLog, showNotice]);
 
   const updateCurrentOrder = useCallback(
     (updater: (order: Order) => Order) => {
@@ -773,11 +832,26 @@ export default function App() {
 
       updateCurrentOrder((order) => ({
         ...order,
+        shiftId: order.shiftId ?? activeShift?.id,
+        branchId:
+          order.branchId ??
+          activeShift?.branchId ??
+          normalizeBranchId(brandSettings.storeBranch),
+        registerNumber:
+          activeShift?.registerNumber ?? order.registerNumber ?? DEFAULT_REGISTER_NUMBER,
+        employeeId: order.employeeId ?? activeShift?.employeeId,
+        employeeRole: order.employeeRole ?? activeShift?.role,
         items: [...order.items, newLine],
       }));
       setSelectedLineId(newLine.id);
     },
-    [ensureCurrentOrderMutable, preferredSize, updateCurrentOrder]
+    [
+      activeShift,
+      brandSettings.storeBranch,
+      ensureCurrentOrderMutable,
+      preferredSize,
+      updateCurrentOrder,
+    ]
   );
 
   // Select size: update selected line if it supports sizes, else update preferred default size
@@ -1091,9 +1165,19 @@ export default function App() {
   const handleChangeRegister = useCallback(
     (registerNumber: string) => {
       if (!ensureCurrentOrderMutable()) return;
+      if (
+        activeShift &&
+        normalizeRegisterNumber(registerNumber) !==
+          normalizeRegisterNumber(activeShift.registerNumber)
+      ) {
+        showNotice(
+          `Register # is locked to active shift (${activeShift.id} · #${activeShift.registerNumber}). Close EOD before switching registers.`
+        );
+        return;
+      }
       updateCurrentOrder((order) => ({ ...order, registerNumber }));
     },
-    [ensureCurrentOrderMutable, updateCurrentOrder]
+    [activeShift, ensureCurrentOrderMutable, showNotice, updateCurrentOrder]
   );
 
   const handleKeypadPress = useCallback(
@@ -1191,8 +1275,70 @@ export default function App() {
   ]);
 
   // --- Employee Shift & EOD Check-Out Handlers ---
+  const bindOrAdvanceOrderForShift = useCallback(
+    (shift: ActiveShift) => {
+      if (currentOrder.status === 'open' && !currentOrder.shiftId && currentOrder.items.length === 0) {
+        updateCurrentOrder((order) => ({
+          ...order,
+          shiftId: shift.id,
+          branchId: shift.branchId,
+          registerNumber: shift.registerNumber,
+          employeeId: shift.employeeId,
+          employeeRole: shift.role,
+        }));
+        return;
+      }
+
+      // If current order is locked or already belongs to another shift/closed shift, start a fresh shift order
+      if (
+        isOrderLocked(currentOrder) ||
+        (currentOrder.shiftId && currentOrder.shiftId !== shift.id)
+      ) {
+        const nextNum =
+          orders.reduce((max, o) => Math.max(max, o.orderNumber), activeOrderNumber) + 1;
+        const freshOrder: Order = {
+          orderNumber: nextNum,
+          registerNumber: shift.registerNumber,
+          branchId: shift.branchId,
+          shiftId: shift.id,
+          location: currentOrder.location,
+          paymentType: 'Cash',
+          items: [],
+          paidInput: '',
+          taxRatePercent: taxPercent,
+          discountPercent: 0,
+          serviceChargePercent: 0,
+          currencyCode: activeCurrency.code,
+          employeeId: shift.employeeId,
+          employeeRole: shift.role,
+          createdAt: formatTimestampWithSeconds(),
+          status: 'open',
+          paymentStatus: 'unpaid',
+        };
+        setOrders((prev) => [...prev, freshOrder]);
+        setActiveOrderNumber(nextNum);
+        setSelectedLineId(null);
+      }
+    },
+    [
+      activeCurrency.code,
+      activeOrderNumber,
+      currentOrder,
+      orders,
+      taxPercent,
+      updateCurrentOrder,
+    ]
+  );
+
   const handleRequestClockIn = useCallback(
     (employeeId: string, role: StaffRole) => {
+      if (activeShift && activeShift.status !== 'closed') {
+        showNotice(
+          `${activeShift.employeeId} already has an open shift (${activeShift.id}). Complete EOD or clock out first.`
+        );
+        return;
+      }
+
       // Normal staff MUST enter an opening cash float before checking in
       if (role === 'staff') {
         setPendingStaffCheckIn(employeeId);
@@ -1200,32 +1346,55 @@ export default function App() {
       }
 
       // Admin and Manager log in directly with no opening float required
-      const clockInAt = Date.now();
-      setActiveShift({ employeeId, role, clockInAt });
+      const shift = startShiftRecord({
+        employeeId,
+        role,
+        branchId: normalizeBranchId(brandSettings.storeBranch),
+        registerNumber: normalizeRegisterNumber(
+          currentOrder.registerNumber || DEFAULT_REGISTER_NUMBER
+        ),
+      });
+      setActiveShift(shift);
+      bindOrAdvanceOrderForShift(shift);
       showNotice(
-        `${employeeId} (${formatStaffRole(role)}) logged in · No opening float required`
+        `${shift.employeeId} (${formatStaffRole(role)}) logged in · ${shift.id} · Reg #${shift.registerNumber}`
       );
     },
-    [showNotice]
+    [
+      activeShift,
+      bindOrAdvanceOrderForShift,
+      brandSettings.storeBranch,
+      currentOrder.registerNumber,
+      showNotice,
+    ]
   );
 
   const handleConfirmStaffOpeningFloat = useCallback(
     (openingFloat: number) => {
       if (!pendingStaffCheckIn) return;
-      const employeeId = pendingStaffCheckIn;
-      const clockInAt = Date.now();
-      setActiveShift({
-        employeeId,
+      const shift = startShiftRecord({
+        employeeId: pendingStaffCheckIn,
         role: 'staff',
-        clockInAt,
+        branchId: normalizeBranchId(brandSettings.storeBranch),
+        registerNumber: normalizeRegisterNumber(
+          currentOrder.registerNumber || DEFAULT_REGISTER_NUMBER
+        ),
         openingFloat,
       });
+      setActiveShift(shift);
+      bindOrAdvanceOrderForShift(shift);
       setPendingStaffCheckIn(null);
       showNotice(
-        `${employeeId} (Staff) checked in · Opening Float ${formatCurrency(openingFloat)}`
+        `${shift.employeeId} (Staff) checked in · Float ${formatCurrency(openingFloat)} · Reg #${shift.registerNumber}`
       );
     },
-    [pendingStaffCheckIn, showNotice]
+    [
+      bindOrAdvanceOrderForShift,
+      brandSettings.storeBranch,
+      currentOrder.registerNumber,
+      pendingStaffCheckIn,
+      showNotice,
+    ]
   );
 
   const handleCheckoutToEod = useCallback(() => {
@@ -1239,15 +1408,19 @@ export default function App() {
     const clockOutAt = Date.now();
     const durationMs = Math.max(0, clockOutAt - activeShift.clockInAt);
     const completed: CompletedShift = {
-      id: `shift-${clockOutAt}`,
+      id: activeShift.id,
+      branchId: activeShift.branchId,
+      registerNumber: activeShift.registerNumber,
       employeeId: activeShift.employeeId,
       role: activeShift.role,
       clockInAt: activeShift.clockInAt,
       clockOutAt,
       durationMs,
       openingFloat: activeShift.openingFloat,
+      status: 'closed',
+      eodClosed: false,
     };
-    setShiftLog((prev) => [completed, ...prev].slice(0, 20));
+    setShiftLog((prev) => [completed, ...prev].slice(0, 100));
     setActiveShift(null);
     showNotice(
       `${activeShift.employeeId} (${formatStaffRole(activeShift.role)}) clocked out (${formatShiftDuration(durationMs)})`
@@ -1255,94 +1428,62 @@ export default function App() {
   }, [activeShift, showNotice]);
 
   const handleCompleteEodCheckout = useCallback(
-    (params: CompleteEodPayload): EodReport => {
-      const checkInAt = activeShift?.clockInAt ?? params.checkOutAt;
-      const employeeId = activeShift?.employeeId ?? 'UNKNOWN';
-      const role = activeShift?.role ?? 'staff';
-      const durationMs = Math.max(0, params.checkOutAt - checkInAt);
-      const cashVariance = subtractMoney(
-        params.cashCounted,
-        params.cashExpected,
-        activePrecision
-      );
-      const varianceStatus: 'balanced' | 'extra' | 'short' =
-        cashVariance > 0 ? 'extra' : cashVariance < 0 ? 'short' : 'balanced';
-
-      const netCashCollected = subtractMoney(
-        params.cashCounted,
-        params.openingFloat,
-        activePrecision
-      );
-      const totalCollected = addMoney(
-        netCashCollected,
-        addMoney(
-          params.metrics.cardTotal,
-          params.metrics.onlineTotal,
-          activePrecision
-        ),
-        activePrecision
-      );
-
-      const report: EodReport = {
-        id: `eod-${params.checkOutAt}`,
-        employeeId,
-        role,
-        registerNumber: currentOrder.registerNumber || DEFAULT_REGISTER_NUMBER,
-        checkInAt,
-        checkOutAt: params.checkOutAt,
-        durationMs,
-        completedOrdersCount: params.metrics.completedOrdersCount,
-        subtotal: params.metrics.subtotal,
-        tax: params.metrics.tax,
-        discounts: params.metrics.discounts,
-        totalRevenue: params.metrics.totalRevenue,
+    (
+      params: CompleteEodPayload
+    ): { ok: boolean; report?: EodReport; message?: string } => {
+      const closure = closeShiftEod({
+        activeShift,
+        registerNumber: params.registerNumber,
+        branchId: params.branchId,
+        orders,
+        eodReports,
+        shiftLog,
+        defaultTaxPercent: taxPercent,
         openingFloat: params.openingFloat,
-        cashSales: params.cashSales,
-        cashExpected: params.cashExpected,
-        cashCounted: params.cashCounted,
-        cashVariance,
-        varianceStatus,
+        cashAdjustments: params.cashAdjustments,
         denominations: params.denominations,
-        cardTotal: params.metrics.cardTotal,
-        giftCardTotal: params.metrics.giftCardTotal,
-        onlineTotal: params.metrics.onlineTotal,
-        netsTotal: params.metrics.netsTotal,
-        qrTotal: params.metrics.qrTotal,
-        chequeTotal: params.metrics.chequeTotal,
-        kioskTotal: params.metrics.kioskTotal,
-        totalCollected,
-        cardEodAutoClosed: true,
-        onlineEodAutoClosed: true,
+        cashCounted: params.cashCounted,
         notes: params.notes,
-      };
+        checkOutAt: params.checkOutAt,
+        currencyCode: activeCurrency.code,
+        precision: activePrecision,
+      });
 
-      const completedShift: CompletedShift = {
-        id: `shift-eod-${params.checkOutAt}`,
-        employeeId,
-        role,
-        clockInAt: checkInAt,
-        clockOutAt: params.checkOutAt,
-        durationMs,
-        openingFloat: params.openingFloat,
-        eodClosed: true,
-      };
+      if (!closure.ok || !closure.report || !closure.closedShift) {
+        showNotice(closure.message ?? 'Unable to complete EOD check-out.');
+        return { ok: false, message: closure.message };
+      }
 
-      setEodReports((prev) => [report, ...prev].slice(0, 30));
-      setShiftLog((prev) => [completedShift, ...prev].slice(0, 20));
+      const { report, closedShift, stampedOrders } = closure;
+      if (stampedOrders) {
+        setOrders(stampedOrders);
+      }
+      setEodReports((prev) => [report, ...prev].slice(0, 200));
+      setShiftLog((prev) => [closedShift, ...prev].slice(0, 100));
       setActiveShift(null);
       playPrintReceiptSound();
+
       const varianceLabel =
-        varianceStatus === 'extra'
-          ? `Cash Extra +${formatCurrency(cashVariance)}`
-          : varianceStatus === 'short'
-          ? `Cash Short ${formatCurrency(cashVariance)}`
+        report.varianceStatus === 'extra'
+          ? `Cash Extra +${formatCurrency(report.cashVariance)}`
+          : report.varianceStatus === 'short'
+          ? `Cash Short ${formatCurrency(report.cashVariance)}`
           : 'Cash Balanced';
       showNotice(
-        `EOD closed for ${employeeId} · ${varianceLabel} · Card & Online EOD Auto-Closed`
+        `EOD closed for ${report.employeeId} (${report.shiftId}) · ${varianceLabel}`
       );
-      return report;
+      return { ok: true, report };
     },
-    [activePrecision, activeShift, currentOrder.registerNumber, showNotice]
+    [
+      activeCurrency.code,
+      activePrecision,
+      activeShift,
+      eodReports,
+      orders,
+      shiftLog,
+      showNotice,
+      taxPercent,
+    ]
   );
 
   // --- Category Menu CRUD Handlers ---
@@ -1801,16 +1942,35 @@ export default function App() {
       employeeId: activeShift?.employeeId,
       employeeRole: activeShift?.role,
       shiftId: activeShift?.id,
-      branchId: activeShift?.branchId,
-      registerNumber: currentOrder.registerNumber || DEFAULT_REGISTER_NUMBER,
+      branchId:
+        activeShift?.branchId ?? normalizeBranchId(brandSettings.storeBranch),
+      registerNumber:
+        activeShift?.registerNumber ??
+        (currentOrder.registerNumber || DEFAULT_REGISTER_NUMBER),
       currencyCode: activeCurrency.code,
       nowMs: nowDate.getTime(),
       timestamp: formatTimestampWithSeconds(nowDate),
     }),
-    [activeCurrency.code, activeShift, currentOrder.registerNumber]
+    [
+      activeCurrency.code,
+      activeShift,
+      brandSettings.storeBranch,
+      currentOrder.registerNumber,
+    ]
   );
 
   const handleCompleteOrder = useCallback(() => {
+    const shiftGuard = validateShiftTransactionAccess(
+      currentOrder,
+      activeShift,
+      eodReports,
+      shiftLog
+    );
+    if (!shiftGuard.ok) {
+      showNotice(shiftGuard.message ?? 'Transaction blocked for this shift.');
+      return false;
+    }
+
     const nowDate = new Date();
     const actorCtx = buildActorContext(nowDate);
     const result = completeOrderWithPayment(currentOrder, totals, actorCtx);
@@ -1845,10 +2005,13 @@ export default function App() {
     );
     return true;
   }, [
+    activeShift,
     appendOrderAuditEntries,
     buildActorContext,
     currentOrder,
+    eodReports,
     recordOrderInCustomerHistory,
+    shiftLog,
     showNotice,
     totals,
     updateCurrentOrder,
@@ -1892,8 +2055,11 @@ export default function App() {
 
     const newOrder: Order = {
       orderNumber: nextOrderNumber,
-      registerNumber: currentOrder.registerNumber || DEFAULT_REGISTER_NUMBER,
-      branchId: activeShift?.branchId,
+      registerNumber:
+        activeShift?.registerNumber ??
+        (currentOrder.registerNumber || DEFAULT_REGISTER_NUMBER),
+      branchId:
+        activeShift?.branchId ?? normalizeBranchId(brandSettings.storeBranch),
       shiftId: activeShift?.id,
       location: currentOrder.location,
       paymentType: 'Cash',
@@ -2002,8 +2168,11 @@ export default function App() {
       const freshOrderNumber = maxOrderNum + 1;
       const freshOrder: Order = {
         orderNumber: freshOrderNumber,
-        registerNumber: currentOrder.registerNumber || DEFAULT_REGISTER_NUMBER,
-        branchId: activeShift?.branchId,
+        registerNumber:
+          activeShift?.registerNumber ??
+          (currentOrder.registerNumber || DEFAULT_REGISTER_NUMBER),
+        branchId:
+          activeShift?.branchId ?? normalizeBranchId(brandSettings.storeBranch),
         shiftId: activeShift?.id,
         location: currentOrder.location,
         paymentType: 'Cash',
@@ -2039,6 +2208,20 @@ export default function App() {
 
   const handleRefundOrder = useCallback(
     (reason: string) => {
+      if (
+        currentOrder.shiftId &&
+        isShiftClosed(currentOrder.shiftId, eodReports, shiftLog) &&
+        !activeShift
+      ) {
+        showNotice(
+          `Shift ${currentOrder.shiftId} is closed. Clock in to an open shift before issuing a post-close refund.`
+        );
+        return false;
+      }
+      if (activeShift && isShiftClosed(activeShift.id, eodReports, shiftLog)) {
+        showNotice(`Active shift ${activeShift.id} is closed.`);
+        return false;
+      }
       const actorCtx = buildActorContext(new Date());
       const transition = refundCompletedOrder(currentOrder, totals, {
         reason,
@@ -2062,9 +2245,12 @@ export default function App() {
       return true;
     },
     [
+      activeShift,
       appendOrderAuditEntries,
       buildActorContext,
       currentOrder,
+      eodReports,
+      shiftLog,
       showNotice,
       totals,
       updateCurrentOrder,
@@ -2800,10 +2986,17 @@ export default function App() {
       {showEodModal && (
         <EodCheckoutModal
           activeShift={activeShift}
-          registerNumber={currentOrder.registerNumber || DEFAULT_REGISTER_NUMBER}
+          registerNumber={
+            activeShift?.registerNumber ??
+            (currentOrder.registerNumber || DEFAULT_REGISTER_NUMBER)
+          }
+          branchId={
+            activeShift?.branchId ?? normalizeBranchId(brandSettings.storeBranch)
+          }
           orders={orders}
           defaultTaxPercent={taxPercent}
           eodReports={eodReports}
+          shiftLog={shiftLog}
           brand={brandSettings}
           triggeredByCheckout={eodOpenedByCheckout}
           onCompleteEod={handleCompleteEodCheckout}
@@ -2845,6 +3038,7 @@ export default function App() {
         <OpeningFloatModal
           employeeId={pendingStaffCheckIn}
           registerNumber={currentOrder.registerNumber || DEFAULT_REGISTER_NUMBER}
+          branchId={normalizeBranchId(brandSettings.storeBranch)}
           onConfirm={handleConfirmStaffOpeningFloat}
           onCancel={() => setPendingStaffCheckIn(null)}
         />

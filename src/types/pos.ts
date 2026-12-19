@@ -195,26 +195,30 @@ export interface OrderTotals {
 
 export type StaffRole = 'staff' | 'manager' | 'admin';
 
+export type ShiftStatus = 'open' | 'closed';
+
 export interface ActiveShift {
-  id?: string;
-  branchId?: string;
-  registerNumber?: string;
+  id: string;
+  branchId: string;
+  registerNumber: string;
   employeeId: string;
   role: StaffRole;
   clockInAt: number;
   openingFloat?: number;
+  status?: ShiftStatus;
 }
 
 export interface CompletedShift {
   id: string;
-  branchId?: string;
-  registerNumber?: string;
+  branchId: string;
+  registerNumber: string;
   employeeId: string;
   role?: StaffRole;
   clockInAt: number;
   clockOutAt: number;
   durationMs: number;
   openingFloat?: number;
+  status?: ShiftStatus;
   eodClosed?: boolean;
   eodReportId?: string;
 }
@@ -230,8 +234,8 @@ export interface DenominationEntry {
 
 export interface EodReport {
   id: string;
-  branchId?: string;
-  shiftId?: string;
+  branchId: string;
+  shiftId: string;
   employeeId: string;
   role?: StaffRole;
   registerNumber: string;
@@ -240,20 +244,31 @@ export interface EodReport {
   checkOutAt: number;
   durationMs: number;
   completedOrdersCount: number;
+  refundedOrdersCount?: number;
+  voidedOrdersCount?: number;
+  cancelledOrdersCount?: number;
+  openOrdersCount?: number;
   subtotal: number;
   tax: number;
   discounts: number;
+  grossRevenue?: number;
+  refundedTotal?: number;
   totalRevenue: number;
   openingFloat?: number;
   cashSales?: number;
+  cashRefunds?: number;
+  cashAdjustments?: number;
+  netCashSales?: number;
   cashExpected: number;
   cashCounted: number;
   cashVariance: number;
   varianceStatus?: 'balanced' | 'extra' | 'short';
   denominations?: DenominationEntry[];
   cardTotal: number;
+  cardRefunds?: number;
   giftCardTotal: number;
   onlineTotal?: number;
+  onlineRefunds?: number;
   netsTotal?: number;
   qrTotal?: number;
   chequeTotal?: number;
@@ -261,6 +276,7 @@ export interface EodReport {
   totalCollected?: number;
   cardEodAutoClosed?: boolean;
   onlineEodAutoClosed?: boolean;
+  lockedAt?: number;
   notes: string;
 }
 

@@ -333,7 +333,12 @@ export function EmployeeShiftControl({
                       {formatStaffRole(activeShift.role)}
                     </span>
                   </div>
-                  <div className="text-[11px] text-[#75553e]">Active shift</div>
+                  <div className="text-[11px] text-[#75553e] font-mono">
+                    {activeShift.id} · Reg #{activeShift.registerNumber}
+                  </div>
+                  <div className="text-[10.5px] text-[#7b5b43]">
+                    Branch: {activeShift.branchId}
+                  </div>
                 </div>
                 <div className="font-mono font-bold text-[14px] tabular-nums text-[#2b180e]">
                   {formatShiftDuration(elapsedMs)}
@@ -370,7 +375,10 @@ export function EmployeeShiftControl({
                     <div className="min-w-0">
                       <div className="font-mono font-semibold text-[#3a2214]">
                         {entry.employeeId} ({formatStaffRole(entry.role)})
-                        {entry.eodClosed ? ' · EOD' : ''}
+                        {entry.eodClosed ? ' · EOD Closed' : ' · Closed'}
+                      </div>
+                      <div className="text-[10px] font-mono text-[#8b6a50]">
+                        Reg #{entry.registerNumber || '—'} · {entry.branchId || 'south-east-store'}
                       </div>
                       <div className="text-[10.5px] font-mono tabular-nums text-[#7b5b43]">
                         {formatClockTime(entry.clockInAt)} –{' '}

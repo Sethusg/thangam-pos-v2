@@ -12,15 +12,17 @@ import { clampPrecision } from '../domain/finance';
 interface OpeningFloatModalProps {
   employeeId: string;
   registerNumber: string;
+  branchId?: string;
   onConfirm: (openingFloat: number) => void;
   onCancel: () => void;
 }
 
-const PRESET_FLOATS = [50, 100, 150, 200, 300, 500];
+const PRESET_FLOATS = [100, 200, 500, 1000, 2000, 5000];
 
 export function OpeningFloatModal({
   employeeId,
   registerNumber,
+  branchId = 'south-east-store',
   onConfirm,
   onCancel,
 }: OpeningFloatModalProps) {
@@ -92,7 +94,7 @@ export function OpeningFloatModal({
                 Opening Cash Float Required
               </h2>
               <p className="text-[12px] text-[#6d4c35] mt-0.5 truncate">
-                Staff check-in · Register #{registerNumber}
+                Staff check-in · Branch {branchId} · Register #{registerNumber}
               </p>
             </div>
           </div>

@@ -19,16 +19,27 @@ import {
 } from 'lucide-react';
 import {
   DEFAULT_BRAND_SETTINGS,
-  calculateOrderTotals,
   formatCurrency,
   formatSignedCurrency,
   formatTimestampWithSeconds,
+  getActiveCurrencyConfig,
   getActiveCurrencySymbol,
-  roundCurrency,
 } from '../data/menuData';
+import { clampPrecision, roundMoney } from '../domain/finance';
+import {
+  buildGreedyInrDenominations,
+  calculateCashReconciliation,
+  calculateDenominationTotals,
+  computeShiftEodMetrics,
+  createEmptyDenominationCounts,
+  isShiftClosed,
+  normalizeBranchId,
+  validateEodClosure,
+} from '../domain/eod';
 import {
   ActiveShift,
   BrandSettings,
+  CompletedShift,
   DenominationEntry,
   EodReport,
   Order,
@@ -39,61 +50,29 @@ import {
 } from './EmployeeShiftControl';
 import { FreddersEmblem } from './PosIcons';
 
-interface DenominationSpec {
-  id: string;
-  label: string;
-  type: 'bill' | 'coin';
-  value: number;
-  cents: number;
-}
-
-const DENOMINATION_SPECS: DenominationSpec[] = [
-  { id: 'bill-100', label: '$100', type: 'bill', value: 100, cents: 10000 },
-  { id: 'bill-50', label: '$50', type: 'bill', value: 50, cents: 5000 },
-  { id: 'bill-20', label: '$20', type: 'bill', value: 20, cents: 2000 },
-  { id: 'bill-10', label: '$10', type: 'bill', value: 10, cents: 1000 },
-  { id: 'bill-5', label: '$5', type: 'bill', value: 5, cents: 500 },
-  { id: 'bill-1', label: '$1', type: 'bill', value: 1, cents: 100 },
-  { id: 'coin-25', label: '25¢', type: 'coin', value: 0.25, cents: 25 },
-  { id: 'coin-10', label: '10¢', type: 'coin', value: 0.1, cents: 10 },
-  { id: 'coin-5', label: '5¢', type: 'coin', value: 0.05, cents: 5 },
-  { id: 'coin-1', label: '1¢', type: 'coin', value: 0.01, cents: 1 },
-];
-
-function createEmptyCounts(): Record<string, number> {
-  const map: Record<string, number> = {};
-  for (const spec of DENOMINATION_SPECS) {
-    map[spec.id] = 0;
-  }
-  return map;
-}
-
-function buildGreedyDenominationCounts(amountDollars: number): Record<string, number> {
-  const counts = createEmptyCounts();
-  let remainingCents = Math.max(0, Math.round(amountDollars * 100));
-  for (const spec of DENOMINATION_SPECS) {
-    if (remainingCents >= spec.cents) {
-      const qty = Math.floor(remainingCents / spec.cents);
-      counts[spec.id] = qty;
-      remainingCents -= qty * spec.cents;
-    }
-  }
-  return counts;
-}
-
 export interface CompleteEodPayload {
   checkOutAt: number;
+  branchId: string;
+  registerNumber: string;
   openingFloat: number;
+  cashAdjustments: number;
   cashSales: number;
+  cashRefunds: number;
   cashExpected: number;
   cashCounted: number;
   denominations: DenominationEntry[];
   notes: string;
   metrics: {
     completedOrdersCount: number;
+    refundedOrdersCount: number;
+    voidedOrdersCount: number;
+    cancelledOrdersCount: number;
+    openOrdersCount: number;
     subtotal: number;
     tax: number;
     discounts: number;
+    grossRevenue: number;
+    refundedTotal: number;
     totalRevenue: number;
     cardTotal: number;
     giftCardTotal: number;
@@ -112,12 +91,14 @@ function formatSignedVariance(value: number): string {
 interface EodCheckoutModalProps {
   activeShift: ActiveShift | null;
   registerNumber: string;
+  branchId?: string;
   orders: Order[];
   defaultTaxPercent: number;
   eodReports: EodReport[];
+  shiftLog?: CompletedShift[];
   brand?: BrandSettings;
   triggeredByCheckout?: boolean;
-  onCompleteEod: (params: CompleteEodPayload) => EodReport;
+  onCompleteEod: (params: CompleteEodPayload) => { ok: boolean; report?: EodReport; message?: string };
   onQuickClockOut?: () => void;
   onClose: () => void;
 }
@@ -125,9 +106,11 @@ interface EodCheckoutModalProps {
 export function EodCheckoutModal({
   activeShift,
   registerNumber,
+  branchId,
   orders,
   defaultTaxPercent,
   eodReports,
+  shiftLog = [],
   brand = DEFAULT_BRAND_SETTINGS,
   triggeredByCheckout = false,
   onCompleteEod,
@@ -138,26 +121,42 @@ export function EodCheckoutModal({
     activeShift ? 'checkout' : 'history'
   );
   const [now, setNow] = useState<number>(() => Date.now());
+  const currencyConfig = getActiveCurrencyConfig();
+  const currencySymbol = getActiveCurrencySymbol();
+  const precision = clampPrecision(currencyConfig.decimals);
+
   const [openingFloatInput, setOpeningFloatInput] = useState<string>(() =>
     typeof activeShift?.openingFloat === 'number'
-      ? activeShift.openingFloat.toFixed(2)
-      : '0.00'
+      ? activeShift.openingFloat.toFixed(precision)
+      : (0).toFixed(precision)
+  );
+  const [cashAdjustmentsInput, setCashAdjustmentsInput] = useState<string>(
+    (0).toFixed(precision)
   );
   const [notes, setNotes] = useState('');
+  const [validationError, setValidationError] = useState<string | null>(null);
   const [justCompletedReport, setJustCompletedReport] =
     useState<EodReport | null>(null);
   const [selectedHistoryId, setSelectedHistoryId] = useState<string | null>(
     null
   );
 
+  const resolvedBranchId = normalizeBranchId(
+    activeShift?.branchId ?? branchId ?? brand.storeBranch
+  );
+  const resolvedRegisterNumber =
+    activeShift?.registerNumber || registerNumber;
+
   // Sync opening float whenever a different shift checks in
   useEffect(() => {
     setOpeningFloatInput(
       typeof activeShift?.openingFloat === 'number'
-        ? activeShift.openingFloat.toFixed(2)
-        : '0.00'
+        ? activeShift.openingFloat.toFixed(precision)
+        : (0).toFixed(precision)
     );
-  }, [activeShift?.clockInAt, activeShift?.openingFloat]);
+    setCashAdjustmentsInput((0).toFixed(precision));
+    setValidationError(null);
+  }, [activeShift?.id, activeShift?.clockInAt, activeShift?.openingFloat, precision]);
 
   // Real-time 1-second clock for EOD checkout timestamp & duration
   useEffect(() => {
@@ -176,148 +175,99 @@ export function EodCheckoutModal({
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [onClose]);
 
-  const metrics = useMemo(() => {
-    const completed = orders.filter(
-      (o) => o.status === 'completed' && o.items.length > 0
-    );
-    let subtotal = 0;
-    let tax = 0;
-    let discounts = 0;
-    let cashSales = 0;
-    let cardTotal = 0;
-    let netsTotal = 0;
-    let qrTotal = 0;
-    let chequeTotal = 0;
-    let kioskTotal = 0;
-    let giftCardTotal = 0;
-
-    for (const order of completed) {
-      const t = calculateOrderTotals(
-        order.items,
-        order.paidInput,
-        order.taxRatePercent ?? defaultTaxPercent,
-        order.discountPercent ?? 0,
-        order.serviceChargePercent ?? 0
-      );
-      subtotal = roundCurrency(subtotal + t.subtotal);
-      tax = roundCurrency(tax + t.tax);
-      discounts = roundCurrency(discounts + t.discountAmount);
-
-      switch (order.paymentType) {
-        case 'Cash':
-          cashSales = roundCurrency(cashSales + t.total);
-          break;
-        case 'Card':
-          cardTotal = roundCurrency(cardTotal + t.total);
-          break;
-        case 'Nets':
-          netsTotal = roundCurrency(netsTotal + t.total);
-          break;
-        case 'QR':
-          qrTotal = roundCurrency(qrTotal + t.total);
-          break;
-        case 'Cheque':
-          chequeTotal = roundCurrency(chequeTotal + t.total);
-          break;
-        case 'Kiosk':
-          kioskTotal = roundCurrency(kioskTotal + t.total);
-          break;
-        case 'Gift Card':
-          giftCardTotal = roundCurrency(giftCardTotal + t.total);
-          break;
-      }
-    }
-
-    const onlineTotal = roundCurrency(
-      netsTotal + qrTotal + chequeTotal + kioskTotal + giftCardTotal
-    );
-    const totalRevenue = roundCurrency(cashSales + cardTotal + onlineTotal);
-
-    return {
-      completedOrdersCount: completed.length,
-      subtotal,
-      tax,
-      discounts,
-      totalRevenue,
-      cashSales,
-      cardTotal,
-      onlineTotal,
-      netsTotal,
-      qrTotal,
-      chequeTotal,
-      kioskTotal,
-      giftCardTotal,
-    };
-  }, [orders, defaultTaxPercent]);
-
-  // Denomination counts initialized to exact expected cash in drawer (opening float + cash sales)
-  const [denomCounts, setDenomCounts] = useState<Record<string, number>>(() =>
-    buildGreedyDenominationCounts(
-      roundCurrency((activeShift?.openingFloat ?? 0) + metrics.cashSales)
-    )
+  const metrics = useMemo(
+    () =>
+      computeShiftEodMetrics(
+        orders,
+        {
+          shiftId: activeShift?.id ?? '',
+          registerNumber: resolvedRegisterNumber,
+          branchId: resolvedBranchId,
+        },
+        defaultTaxPercent,
+        precision
+      ),
+    [
+      orders,
+      activeShift?.id,
+      resolvedRegisterNumber,
+      resolvedBranchId,
+      defaultTaxPercent,
+      precision,
+    ]
   );
 
   const openingFloat = useMemo(() => {
     const parsed = Number.parseFloat(openingFloatInput);
-    return Number.isFinite(parsed) && parsed >= 0 ? roundCurrency(parsed) : 0;
-  }, [openingFloatInput]);
+    return Number.isFinite(parsed) && parsed >= 0
+      ? roundMoney(parsed, precision)
+      : 0;
+  }, [openingFloatInput, precision]);
 
-  const expectedCashInDrawer = roundCurrency(openingFloat + metrics.cashSales);
+  const cashAdjustments = useMemo(() => {
+    const parsed = Number.parseFloat(cashAdjustmentsInput);
+    return Number.isFinite(parsed) ? roundMoney(parsed, precision) : 0;
+  }, [cashAdjustmentsInput, precision]);
 
-  const currencySymbol = getActiveCurrencySymbol();
+  // Denomination counts initialized to exact expected cash in drawer (opening float + net cash sales)
+  const [denomCounts, setDenomCounts] = useState<Record<string, number>>(() =>
+    buildGreedyInrDenominations(
+      roundMoney((activeShift?.openingFloat ?? 0) + metrics.netCashSales, precision)
+    )
+  );
 
-  const denominationEntries = useMemo<DenominationEntry[]>(() => {
-    return DENOMINATION_SPECS.map((spec) => {
-      const count = Math.max(0, Math.floor(denomCounts[spec.id] ?? 0));
-      const total = roundCurrency((count * spec.cents) / 100);
-      const label =
-        spec.type === 'bill' ? `${currencySymbol}${spec.value}` : spec.label;
-      return {
-        id: spec.id,
-        label,
-        type: spec.type,
-        value: spec.value,
-        count,
-        total,
-      };
-    });
-  }, [denomCounts, currencySymbol]);
+  const denomTotals = useMemo(
+    () => calculateDenominationTotals(denomCounts, precision),
+    [denomCounts, precision]
+  );
+  const denominationEntries = denomTotals.entries;
+  const billsTotal = denomTotals.billsTotal;
+  const coinsTotal = denomTotals.coinsTotal;
+  const cashCounted = denomTotals.totalCash;
 
-  const billsTotal = useMemo(
+  const reconciliation = useMemo(
     () =>
-      roundCurrency(
-        denominationEntries
-          .filter((d) => d.type === 'bill')
-          .reduce((sum, d) => sum + d.total, 0)
-      ),
-    [denominationEntries]
+      calculateCashReconciliation({
+        openingFloat,
+        cashSales: metrics.cashSales,
+        cashRefunds: metrics.cashRefunds,
+        cashAdjustments,
+        actualClosingCash: cashCounted,
+        precision,
+      }),
+    [
+      openingFloat,
+      metrics.cashSales,
+      metrics.cashRefunds,
+      cashAdjustments,
+      cashCounted,
+      precision,
+    ]
   );
 
-  const coinsTotal = useMemo(
-    () =>
-      roundCurrency(
-        denominationEntries
-          .filter((d) => d.type === 'coin')
-          .reduce((sum, d) => sum + d.total, 0)
-      ),
-    [denominationEntries]
+  const expectedCashInDrawer = reconciliation.expectedClosingCash;
+  const netCashCollected = reconciliation.netCashCollected;
+  const cashVariance = reconciliation.cashVariance;
+  const varianceStatus = reconciliation.varianceStatus;
+
+  const alreadyClosedShift = isShiftClosed(
+    activeShift?.id,
+    eodReports,
+    shiftLog
   );
 
-  const cashCounted = roundCurrency(billsTotal + coinsTotal);
-  const netCashCollected = roundCurrency(cashCounted - openingFloat);
-  const cashVariance = roundCurrency(cashCounted - expectedCashInDrawer);
-  const varianceStatus: 'balanced' | 'extra' | 'short' =
-    cashVariance > 0 ? 'extra' : cashVariance < 0 ? 'short' : 'balanced';
-  // Card EOD and Online EOD auto-close to exact settled income ($0.00 variance)
-  const totalEodCollected = roundCurrency(
-    netCashCollected + metrics.cardTotal + metrics.onlineTotal
+  // Card EOD and Online EOD auto-close to net settled income
+  const totalEodCollected = roundMoney(
+    netCashCollected + metrics.netCardTotal + metrics.netOnlineTotal,
+    precision
   );
+
   const liveCollectionRows = useMemo(() => {
     const rows = [
       {
-        label: 'Cash',
-        income: metrics.cashSales,
-        collected: netCashCollected,
+        label: 'Cash (Net of Refunds)',
+        income: metrics.netCashSales,
+        collected: roundMoney(netCashCollected - cashAdjustments, precision),
         mode: 'cash' as const,
       },
       {
@@ -340,8 +290,8 @@ export function EodCheckoutModal({
       },
       {
         label: 'Visa/Master',
-        income: metrics.cardTotal,
-        collected: metrics.cardTotal,
+        income: metrics.netCardTotal,
+        collected: metrics.netCardTotal,
         mode: 'card' as const,
       },
       {
@@ -359,14 +309,8 @@ export function EodCheckoutModal({
         mode: 'online' as const,
       });
     }
-    rows.push({
-      label: 'Refund by Cheque',
-      income: 0,
-      collected: 0,
-      mode: 'online' as const,
-    });
     return rows;
-  }, [metrics, netCashCollected]);
+  }, [metrics, netCashCollected, cashAdjustments, precision]);
 
   const liveDurationMs = activeShift
     ? Math.max(0, now - activeShift.clockInAt)
@@ -377,43 +321,86 @@ export function EodCheckoutModal({
       ? Math.min(9999, Math.max(0, Math.floor(nextCount)))
       : 0;
     setDenomCounts((prev) => ({ ...prev, [id]: safe }));
+    setValidationError(null);
   };
 
   const handleAutoFillExact = () => {
-    setDenomCounts(buildGreedyDenominationCounts(expectedCashInDrawer));
+    setDenomCounts(buildGreedyInrDenominations(expectedCashInDrawer));
+    setValidationError(null);
   };
 
   const handleClearCounts = () => {
-    setDenomCounts(createEmptyCounts());
+    setDenomCounts(createEmptyDenominationCounts());
+    setValidationError(null);
   };
 
   const handleConfirmEod = (e: React.FormEvent) => {
     e.preventDefault();
-    if (!activeShift) return;
-    const report = onCompleteEod({
-      checkOutAt: Date.now(),
+    const checkOutAt = Date.now();
+    const validation = validateEodClosure({
+      activeShift,
+      registerNumber: resolvedRegisterNumber,
+      branchId: resolvedBranchId,
+      orders,
+      eodReports,
+      shiftLog,
+      defaultTaxPercent,
       openingFloat,
+      cashAdjustments,
+      denominations: denominationEntries,
+      cashCounted,
+      notes,
+      checkOutAt,
+      currencyCode: currencyConfig.code,
+      precision,
+    });
+
+    if (!validation.ok) {
+      setValidationError(validation.message ?? 'Cannot complete EOD check-out.');
+      return;
+    }
+
+    const result = onCompleteEod({
+      checkOutAt,
+      branchId: resolvedBranchId,
+      registerNumber: resolvedRegisterNumber,
+      openingFloat,
+      cashAdjustments,
       cashSales: metrics.cashSales,
+      cashRefunds: metrics.cashRefunds,
       cashExpected: expectedCashInDrawer,
       cashCounted,
       denominations: denominationEntries.filter((d) => d.count > 0),
       notes: notes.trim(),
       metrics: {
         completedOrdersCount: metrics.completedOrdersCount,
+        refundedOrdersCount: metrics.refundedOrdersCount,
+        voidedOrdersCount: metrics.voidedOrdersCount,
+        cancelledOrdersCount: metrics.cancelledOrdersCount,
+        openOrdersCount: metrics.openOrdersCount,
         subtotal: metrics.subtotal,
         tax: metrics.tax,
         discounts: metrics.discounts,
+        grossRevenue: metrics.grossRevenue,
+        refundedTotal: metrics.refundedTotal,
         totalRevenue: metrics.totalRevenue,
-        cardTotal: metrics.cardTotal,
+        cardTotal: metrics.netCardTotal,
         giftCardTotal: metrics.giftCardTotal,
-        onlineTotal: metrics.onlineTotal,
+        onlineTotal: metrics.netOnlineTotal,
         netsTotal: metrics.netsTotal,
         qrTotal: metrics.qrTotal,
         chequeTotal: metrics.chequeTotal,
         kioskTotal: metrics.kioskTotal,
       },
     });
-    setJustCompletedReport(report);
+
+    if (!result.ok || !result.report) {
+      setValidationError(result.message ?? 'Failed to complete EOD check-out.');
+      return;
+    }
+
+    setValidationError(null);
+    setJustCompletedReport(result.report);
   };
 
   const handlePrintEod = () => {
@@ -456,7 +443,8 @@ export function EodCheckoutModal({
                 End-of-Day (EOD) Check-Out &amp; Cash Count
               </h2>
               <p className="text-[12px] text-[#6d4c35] mt-0.5">
-                {brand.storeName} · Register #{registerNumber}
+                {brand.storeName} · Branch {resolvedBranchId} · Register #
+                {resolvedRegisterNumber}
               </p>
             </div>
           </div>
@@ -546,6 +534,18 @@ export function EodCheckoutModal({
 
                 <div className="space-y-1 text-[11.5px]">
                   <div className="flex justify-between">
+                    <span className="text-[#5e4a3d]">Shift ID</span>
+                    <span className="font-mono text-[10.5px] font-bold">
+                      {displayedReport.shiftId}
+                    </span>
+                  </div>
+                  <div className="flex justify-between">
+                    <span className="text-[#5e4a3d]">Branch / Register</span>
+                    <span className="tabular-nums">
+                      {displayedReport.branchId} · #{displayedReport.registerNumber}
+                    </span>
+                  </div>
+                  <div className="flex justify-between">
                     <span className="text-[#5e4a3d]">User ID</span>
                     <span className="font-bold">
                       {displayedReport.employeeId} (
@@ -553,9 +553,9 @@ export function EodCheckoutModal({
                     </span>
                   </div>
                   <div className="flex justify-between">
-                    <span className="text-[#5e4a3d]">Register #</span>
-                    <span className="tabular-nums">
-                      {displayedReport.registerNumber}
+                    <span className="text-[#5e4a3d]">Record Status</span>
+                    <span className="font-sans font-bold text-[10px] uppercase text-[#1f572d] bg-[#e6f3e6] px-1.5 py-0.5 rounded">
+                      EOD CLOSED · LOCKED
                     </span>
                   </div>
                   <div className="flex justify-between">
@@ -593,6 +593,27 @@ export function EodCheckoutModal({
                       {displayedReport.completedOrdersCount}
                     </span>
                   </div>
+                  {(displayedReport.refundedOrdersCount ?? 0) > 0 && (
+                    <div className="flex justify-between text-[#7b3122]">
+                      <span>
+                        Refunded Orders ({displayedReport.refundedOrdersCount})
+                      </span>
+                      <span className="tabular-nums">
+                        {formatCurrency(-(displayedReport.refundedTotal ?? 0))}
+                      </span>
+                    </div>
+                  )}
+                  {(displayedReport.voidedOrdersCount ?? 0) +
+                    (displayedReport.cancelledOrdersCount ?? 0) >
+                    0 && (
+                    <div className="flex justify-between text-[#5e4a3d]">
+                      <span>Voided / Cancelled</span>
+                      <span className="tabular-nums">
+                        {(displayedReport.voidedOrdersCount ?? 0) +
+                          (displayedReport.cancelledOrdersCount ?? 0)}
+                      </span>
+                    </div>
+                  )}
                   <div className="flex justify-between">
                     <span className="text-[#5e4a3d]">Cash Sales</span>
                     <span className="tabular-nums">
@@ -659,10 +680,18 @@ export function EodCheckoutModal({
 
                 {/* Collection Summary Table on EOD Slip (Reference Layout) */}
                 {(() => {
-                  const slipCashIncome = displayedReport.cashSales ?? 0;
-                  const slipCashCollected = roundCurrency(
+                  const slipCashIncome =
+                    displayedReport.netCashSales ??
+                    roundMoney(
+                      (displayedReport.cashSales ?? 0) -
+                        (displayedReport.cashRefunds ?? 0),
+                      precision
+                    );
+                  const slipCashCollected = roundMoney(
                     displayedReport.cashCounted -
-                      (displayedReport.openingFloat ?? 0)
+                      (displayedReport.openingFloat ?? 0) -
+                      (displayedReport.cashAdjustments ?? 0),
+                    precision
                   );
                   const slipNets = displayedReport.netsTotal ?? 0;
                   const slipCheque = displayedReport.chequeTotal ?? 0;
@@ -700,14 +729,17 @@ export function EodCheckoutModal({
                       : []),
                     { label: 'Refund by Cheque', income: 0, collected: 0 },
                   ];
-                  const slipTotalIncome = roundCurrency(
-                    slipRows.reduce((s, r) => s + r.income, 0)
+                  const slipTotalIncome = roundMoney(
+                    slipRows.reduce((s, r) => s + r.income, 0),
+                    precision
                   );
-                  const slipTotalCollected = roundCurrency(
-                    slipRows.reduce((s, r) => s + r.collected, 0)
+                  const slipTotalCollected = roundMoney(
+                    slipRows.reduce((s, r) => s + r.collected, 0),
+                    precision
                   );
-                  const slipExcessShort = roundCurrency(
-                    slipTotalCollected - slipTotalIncome
+                  const slipExcessShort = roundMoney(
+                    slipTotalCollected - slipTotalIncome,
+                    precision
                   );
                   return (
                     <div className="border-t border-dashed border-[#6e5849] pt-2.5">
@@ -805,19 +837,38 @@ export function EodCheckoutModal({
                     </div>
                   )}
 
-                {/* Cash Variance Details on Slip */}
+                {/* Cash Reconciliation Details on Slip */}
                 <div className="border-t border-dashed border-[#6e5849] pt-2.5 space-y-1 text-[11.5px]">
-                  {typeof displayedReport.openingFloat === 'number' &&
-                    displayedReport.openingFloat > 0 && (
-                      <div className="flex justify-between">
-                        <span className="text-[#5e4a3d]">Opening Float</span>
-                        <span className="tabular-nums">
-                          {formatCurrency(displayedReport.openingFloat)}
-                        </span>
-                      </div>
-                    )}
                   <div className="flex justify-between">
-                    <span className="text-[#5e4a3d]">Expected Cash</span>
+                    <span className="text-[#5e4a3d]">Opening Float</span>
+                    <span className="tabular-nums">
+                      {formatCurrency(displayedReport.openingFloat ?? 0)}
+                    </span>
+                  </div>
+                  <div className="flex justify-between">
+                    <span className="text-[#5e4a3d]">Gross Cash Sales</span>
+                    <span className="tabular-nums">
+                      {formatCurrency(displayedReport.cashSales ?? 0)}
+                    </span>
+                  </div>
+                  {(displayedReport.cashRefunds ?? 0) > 0 && (
+                    <div className="flex justify-between text-[#7b3122]">
+                      <span>Less: Cash Refunds</span>
+                      <span className="tabular-nums">
+                        {formatCurrency(-(displayedReport.cashRefunds ?? 0))}
+                      </span>
+                    </div>
+                  )}
+                  {(displayedReport.cashAdjustments ?? 0) !== 0 && (
+                    <div className="flex justify-between">
+                      <span className="text-[#5e4a3d]">Cash Adjustments</span>
+                      <span className="tabular-nums">
+                        {formatSignedCurrency(displayedReport.cashAdjustments ?? 0)}
+                      </span>
+                    </div>
+                  )}
+                  <div className="flex justify-between">
+                    <span className="text-[#5e4a3d]">Expected Closing Cash</span>
                     <span className="tabular-nums">
                       {formatCurrency(displayedReport.cashExpected)}
                     </span>
@@ -922,6 +973,9 @@ export function EodCheckoutModal({
                       </span>
                     </p>
                     <p className="mt-1 text-[11px] font-mono tabular-nums text-[#7b5b43]">
+                      {activeShift.id} · Reg #{resolvedRegisterNumber} · {resolvedBranchId}
+                    </p>
+                    <p className="mt-0.5 text-[11px] font-mono tabular-nums text-[#7b5b43]">
                       In:{' '}
                       {formatTimestampWithSeconds(
                         new Date(activeShift.clockInAt)
@@ -956,6 +1010,50 @@ export function EodCheckoutModal({
                   </div>
                 </div>
 
+                {/* Shift Order Status Breakdown (Excludes historical / other-register orders) */}
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-[11.5px]">
+                  <div className="rounded-lg border border-[#c9b39c] bg-[#fbf7f1] px-3 py-2">
+                    <div className="text-[#6f4f38] font-medium">Completed</div>
+                    <div className="font-mono font-bold text-[15px] text-[#22502c]">
+                      {metrics.completedOrdersCount}
+                    </div>
+                  </div>
+                  <div className="rounded-lg border border-[#c9b39c] bg-[#fbf7f1] px-3 py-2">
+                    <div className="text-[#6f4f38] font-medium">Refunded</div>
+                    <div className="font-mono font-bold text-[15px] text-[#7b3122]">
+                      {metrics.refundedOrdersCount} ({formatCurrency(metrics.refundedTotal)})
+                    </div>
+                  </div>
+                  <div className="rounded-lg border border-[#c9b39c] bg-[#fbf7f1] px-3 py-2">
+                    <div className="text-[#6f4f38] font-medium">Voided / Cancelled</div>
+                    <div className="font-mono font-bold text-[15px] text-[#5c3e2a]">
+                      {metrics.voidedOrdersCount + metrics.cancelledOrdersCount}
+                    </div>
+                  </div>
+                  <div className="rounded-lg border border-[#c9b39c] bg-[#fbf7f1] px-3 py-2">
+                    <div className="text-[#6f4f38] font-medium">Open (Unpaid / Partial)</div>
+                    <div className="font-mono font-bold text-[15px] text-[#8b4513]">
+                      {metrics.unpaidOrdersCount} / {metrics.partialOrdersCount}
+                    </div>
+                  </div>
+                </div>
+
+                {metrics.openOrderNumbers.length > 0 && (
+                  <div
+                    role="alert"
+                    className="rounded-lg border border-[#d69b6c] bg-[#fdf3e7] px-3.5 py-2 text-[12px] text-[#723b13] flex items-center gap-2"
+                  >
+                    <AlertTriangle className="w-4 h-4 shrink-0" />
+                    <span>
+                      Open order(s) in this shift (
+                      <strong>
+                        {metrics.openOrderNumbers.map((n) => `#${n}`).join(', ')}
+                      </strong>
+                      ) must be completed or voided before closing EOD.
+                    </span>
+                  </div>
+                )}
+
                 {/* Revenue Addition Bar: Cash Sales + Card Sales + Online Sales = Total Revenue */}
                 <div className="border border-[#bca38a] rounded-lg bg-[#fbf7f1] overflow-hidden">
                   <div className="px-3.5 py-2 bg-[#f1e5d6] border-b border-[#d4bea6] flex flex-wrap items-center justify-between gap-2">
@@ -970,13 +1068,13 @@ export function EodCheckoutModal({
                     <div className="px-3.5 py-2.5">
                       <p className="text-[11px] font-medium text-[#6f4f38] flex items-center gap-1">
                         <Coins className="w-3.5 h-3.5 text-[#7a4b2a]" />
-                        <span>Cash Sales</span>
+                        <span>Net Cash Sales</span>
                       </p>
                       <p className="mt-0.5 font-mono text-[16px] font-bold tabular-nums text-[#2b180e]">
-                        {formatCurrency(metrics.cashSales)}
+                        {formatCurrency(metrics.netCashSales)}
                       </p>
                       <p className="text-[10.5px] font-semibold text-[#75553e] mt-0.5">
-                        Drawer Count · Variance Checked
+                        Gross {formatCurrency(metrics.cashSales)} − Refund {formatCurrency(metrics.cashRefunds)}
                       </p>
                     </div>
                     <div className="px-3.5 py-2.5">
@@ -985,7 +1083,7 @@ export function EodCheckoutModal({
                         <span>+ Card Sales (Visa/MC)</span>
                       </p>
                       <p className="mt-0.5 font-mono text-[16px] font-bold tabular-nums text-[#2b180e]">
-                        {formatCurrency(metrics.cardTotal)}
+                        {formatCurrency(metrics.netCardTotal)}
                       </p>
                       <p className="text-[10.5px] font-bold text-[#1f572d] mt-0.5 flex items-center gap-1">
                         <CheckCircle2 className="w-3 h-3 shrink-0" />
@@ -998,7 +1096,7 @@ export function EodCheckoutModal({
                         <span>+ Online Sales</span>
                       </p>
                       <p className="mt-0.5 font-mono text-[16px] font-bold tabular-nums text-[#2b180e]">
-                        {formatCurrency(metrics.onlineTotal)}
+                        {formatCurrency(metrics.netOnlineTotal)}
                       </p>
                       <p className="text-[10.5px] font-bold text-[#1f572d] mt-0.5 flex items-center gap-1">
                         <CheckCircle2 className="w-3 h-3 shrink-0" />
@@ -1027,7 +1125,7 @@ export function EodCheckoutModal({
                       <div className="flex items-center gap-1.5">
                         <Coins className="w-4 h-4 text-[#5c3620]" />
                         <span className="text-[12.5px] font-bold text-[#442818]">
-                          Cash Denomination Count
+                          INR Cash Denomination Count
                         </span>
                       </div>
                       <div className="flex items-center gap-1.5">
@@ -1053,10 +1151,10 @@ export function EodCheckoutModal({
                     </div>
 
                     <div className="p-3 grid grid-cols-1 sm:grid-cols-2 gap-3">
-                      {/* Bills Column */}
+                      {/* INR Notes Column */}
                       <div>
                         <div className="flex items-center justify-between text-[11px] font-bold uppercase tracking-wider text-[#6d4c35] pb-1.5 mb-1.5 border-b border-[#e5d5c3]">
-                          <span>Bills</span>
+                          <span>Notes (₹500–₹10)</span>
                           <span className="font-mono tabular-nums text-[#3d2415]">
                             {formatCurrency(billsTotal)}
                           </span>
@@ -1119,10 +1217,10 @@ export function EodCheckoutModal({
                         </div>
                       </div>
 
-                      {/* Coins Column */}
+                      {/* INR Coins Column */}
                       <div>
                         <div className="flex items-center justify-between text-[11px] font-bold uppercase tracking-wider text-[#6d4c35] pb-1.5 mb-1.5 border-b border-[#e5d5c3]">
-                          <span>Coins</span>
+                          <span>Coins (₹5–₹1)</span>
                           <span className="font-mono tabular-nums text-[#3d2415]">
                             {formatCurrency(coinsTotal)}
                           </span>
@@ -1187,7 +1285,7 @@ export function EodCheckoutModal({
                         {/* Denomination Subtotals Box */}
                         <div className="mt-4 pt-2.5 border-t border-[#e5d5c3] space-y-1 text-[11.5px]">
                           <div className="flex justify-between text-[#6d4c35]">
-                            <span>Total Bills</span>
+                            <span>Total Notes</span>
                             <span className="font-mono tabular-nums">
                               {formatCurrency(billsTotal)}
                             </span>
@@ -1300,22 +1398,56 @@ export function EodCheckoutModal({
 
                       <div className="px-3.5 py-1.5 flex justify-between">
                         <span className="text-[#5e4330]">
-                          Cash Sales (Completed)
+                          Gross Cash Sales
                         </span>
                         <span className="font-mono tabular-nums text-[#2b180e]">
                           {formatCurrency(metrics.cashSales)}
                         </span>
                       </div>
 
+                      <div className="px-3.5 py-1.5 flex justify-between">
+                        <span className="text-[#5e4330]">
+                          Less: Cash Refunds
+                        </span>
+                        <span className="font-mono tabular-nums text-[#7b3122]">
+                          {formatCurrency(-metrics.cashRefunds)}
+                        </span>
+                      </div>
+
+                      <div className="px-3.5 py-2 flex items-center justify-between gap-2">
+                        <div>
+                          <label
+                            htmlFor="eod-cash-adjustments"
+                            className="text-[#4a301f] block"
+                          >
+                            Cash Adjustments (+/-) ({currencySymbol})
+                          </label>
+                          <span className="text-[10.5px] text-[#7a5b44]">
+                            Petty cash / safe drops
+                          </span>
+                        </div>
+                        <input
+                          id="eod-cash-adjustments"
+                          type="number"
+                          step="0.01"
+                          value={cashAdjustmentsInput}
+                          onChange={(e) => {
+                            setCashAdjustmentsInput(e.target.value);
+                            setValidationError(null);
+                          }}
+                          className="w-24 h-7 px-2 rounded border border-[#cbb49c] bg-white text-right font-mono text-[12px] tabular-nums text-[#2b180e] focus:outline-none focus:border-[#7c4d2f]"
+                        />
+                      </div>
+
                       <div className="px-3.5 py-1.5 flex justify-between font-semibold bg-[#f6eee4]">
-                        <span>Expected Cash in Drawer</span>
+                        <span>Expected Closing Cash</span>
                         <span className="font-mono tabular-nums text-[#2b180e]">
                           {formatCurrency(expectedCashInDrawer)}
                         </span>
                       </div>
 
                       <div className="px-3.5 py-1.5 flex justify-between font-semibold">
-                        <span>Counted Cash (Drawer)</span>
+                        <span>Actual Counted Cash</span>
                         <span className="font-mono tabular-nums text-[#2b180e]">
                           {formatCurrency(cashCounted)}
                         </span>
@@ -1324,14 +1456,14 @@ export function EodCheckoutModal({
                       <div className="px-3.5 py-1.5 flex justify-between text-[11.5px] text-[#5e4330]">
                         <span>Card EOD (Visa/Master)</span>
                         <span className="font-mono tabular-nums font-semibold text-[#1f572d]">
-                          {formatCurrency(metrics.cardTotal)} · Auto-Closed
+                          {formatCurrency(metrics.netCardTotal)} · Auto-Closed
                         </span>
                       </div>
 
                       <div className="px-3.5 py-1.5 flex justify-between text-[11.5px] text-[#5e4330]">
                         <span>Online EOD (Nets/QR/Other)</span>
                         <span className="font-mono tabular-nums font-semibold text-[#1f572d]">
-                          {formatCurrency(metrics.onlineTotal)} · Auto-Closed
+                          {formatCurrency(metrics.netOnlineTotal)} · Auto-Closed
                         </span>
                       </div>
 
@@ -1432,19 +1564,36 @@ export function EodCheckoutModal({
                         htmlFor="eod-notes"
                         className="block text-[11.5px] font-semibold text-[#553520] mb-1"
                       >
-                        Variance / Closing Notes (Optional)
+                        Variance / Closing Notes{' '}
+                        {cashVariance !== 0 ? '(Required for variance)' : '(Optional)'}
                       </label>
                       <input
                         id="eod-notes"
                         type="text"
                         value={notes}
-                        onChange={(e) => setNotes(e.target.value.slice(0, 120))}
-                        placeholder="e.g., Extra $1 from tip jar, drawer verified"
+                        onChange={(e) => {
+                          setNotes(e.target.value.slice(0, 120));
+                          setValidationError(null);
+                        }}
+                        placeholder="e.g., Extra ₹10 from tip jar, drawer verified"
                         className="w-full h-8.5 px-2.5 rounded-lg border border-[#bca38a] bg-white text-[12px] text-[#2b180e] focus:outline-none focus:border-[#7c4d2f]"
                       />
                     </div>
                   </div>
                 </div>
+
+                {(validationError || alreadyClosedShift) && (
+                  <div
+                    role="alert"
+                    className="rounded-lg border border-[#d99d91] bg-[#fcedea] px-3.5 py-2 text-[12px] font-semibold text-[#7a2518] flex items-center gap-2"
+                  >
+                    <AlertTriangle className="w-4 h-4 shrink-0" />
+                    <span>
+                      {validationError ??
+                        `Shift ${activeShift.id} is already closed. Duplicate EOD closure is blocked.`}
+                    </span>
+                  </div>
+                )}
 
                 <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
                   <div>
@@ -1473,7 +1622,12 @@ export function EodCheckoutModal({
                     </button>
                     <button
                       type="submit"
-                      className="h-10 px-4 rounded-lg bg-[#4a2b1a] hover:bg-[#3a2113] text-[#fdf6ee] text-[12.5px] font-semibold flex items-center gap-2 transition-colors cursor-pointer whitespace-nowrap"
+                      disabled={alreadyClosedShift}
+                      className={`h-10 px-4 rounded-lg text-[12.5px] font-semibold flex items-center gap-2 transition-colors whitespace-nowrap ${
+                        alreadyClosedShift
+                          ? 'bg-[#c5b19c] text-[#7a6351] cursor-not-allowed'
+                          : 'bg-[#4a2b1a] hover:bg-[#3a2113] text-[#fdf6ee] cursor-pointer'
+                      }`}
                     >
                       <LogOut className="w-4 h-4" />
                       <span>Confirm EOD Check-Out</span>
@@ -1521,7 +1675,7 @@ export function EodCheckoutModal({
                             <td className="py-2 px-3 font-mono font-bold text-[#2b180e]">
                               <div>{rep.employeeId}</div>
                               <div className="font-sans text-[10px] font-normal text-[#75553e]">
-                                {formatShiftDuration(rep.durationMs)}
+                                {rep.branchId} · #{rep.registerNumber} · {formatShiftDuration(rep.durationMs)}
                               </div>
                             </td>
                             <td className="py-2 px-3 font-mono tabular-nums text-[#4a301f]">
@@ -1573,8 +1727,8 @@ export function EodCheckoutModal({
         {/* Footer */}
         <div className="px-5 py-3 border-t border-[#d5bfa7] bg-[#efe3d4] flex items-center justify-between gap-3">
           <span className="text-[11.5px] text-[#6d4c35]">
-            Counts US bills &amp; coins and logs Extra / Short cash variance per
-            user EOD check-out
+            Counts INR notes (₹500–₹10) &amp; coins (₹5–₹1) and logs Extra / Short
+            cash variance per shift EOD
           </span>
           <button
             type="button"
